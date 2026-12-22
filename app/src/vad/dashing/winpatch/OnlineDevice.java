@@ -22,6 +22,18 @@ final class OnlineDevice {
     static String systemUiApk = "/system/priv-app/AtcSystemUI/AtcSystemUI.apk";
     static String settingsApk = "/system/app/AdayoSettingsService/AdayoSettingsService.apk";
 
+    /**
+     * For the logs: the downloaded builds, the background job as the system sees it, the network (no names, no
+     * addresses) and how much this app and the whole head unit downloaded.
+     */
+    static final String ONLINE_LOG = "date; for d in /data/user_de/0/vad.dashing.winpatch/files/online "
+            + "/data/data/vad.dashing.winpatch/files/online; do ls -la $d 2>/dev/null; done; echo; echo ==== job; "
+            + "dumpsys jobscheduler vad.dashing.winpatch 2>/dev/null | head -n 150; echo; echo ==== wifi; "
+            + "dumpsys wifi 2>/dev/null | grep -m 5 -i \"mWifiInfo\" | grep -o -i -E \"(rssi|link speed|frequency|score): *[-0-9]+[a-z]*\"; "
+            + "echo; echo ==== network; dumpsys connectivity 2>/dev/null | grep -o -E \"type: [A-Z_]+\\[[^]]*\\], state: [A-Z_]+/[A-Z_]+\" "
+            + "| head -n 10; echo; cat /proc/net/dev; echo; U=$(stat -c %u /data/user_de/0/vad.dashing.winpatch 2>/dev/null); "
+            + "echo \"uid $U\"; grep \" $U \" /proc/net/xt_qtaguid/stats 2>/dev/null";
+
     private OnlineDevice() {
     }
 

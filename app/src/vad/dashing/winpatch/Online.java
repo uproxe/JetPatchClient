@@ -8,6 +8,8 @@ import android.content.SharedPreferences;
 import java.io.File;
 import java.io.FileInputStream;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
 /**
@@ -58,7 +60,64 @@ final class Online {
     /** The button on the screen: also gives an update that failed three times another chance. */
     static void retryNow(Context ctx) {
         moreTries(prefs(ctx));
+        resume(prefs(ctx));
         checkNow(ctx);
+    }
+
+    /** A build is being downloaded (also in a pause between two tries): it can be cancelled. */
+    static boolean loading(Context ctx) {
+        return !prefs(ctx).getString("loading", "").isEmpty();
+    }
+
+    /** The download of the build the server offers was cancelled here. */
+    static boolean cancelled(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        return !p.getString("cancelled", "").isEmpty() && "update".equals(p.getString("state", ""));
+    }
+
+    static boolean cancelled(SharedPreferences p, String build) {
+        return build.equals(p.getString("cancelled", ""));
+    }
+
+    /**
+     * «Отменить загрузку»: the running download stops, nothing starts it again on its own (neither the next check nor
+     * a restart of the head unit) until the user asks for it or the server offers another build. What has been
+     * downloaded is kept.
+     */
+    static synchronized void cancel(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        String build = p.getString("loading", "");
+        if (build.isEmpty()) {
+            return; // it has just finished
+        }
+        p.edit().putString("cancelled", build).putString("loading", "").putString("progress", "").putString("error", "").apply();
+        note(p, "Загрузка отменена на ГУ");
+    }
+
+    private static synchronized void resume(SharedPreferences p) {
+        String build = p.getString("cancelled", "");
+        if (!build.isEmpty()) {
+            p.edit().putString("cancelled", "").putString("loading", build).apply();
+            note(p, "Загрузка продолжена на ГУ");
+        }
+    }
+
+    /** Before a download; false when this build was cancelled. */
+    static synchronized boolean startLoad(SharedPreferences p, String build) {
+        if (cancelled(p, build)) {
+            return false;
+        }
+        p.edit().putString("cancelled", "").putString("loading", build).apply();
+        return true;
+    }
+
+    /** The build is here: from now on it cannot be cancelled. False when it was cancelled a moment ago. */
+    static synchronized boolean endLoad(SharedPreferences p, String build) {
+        if (cancelled(p, build)) {
+            return false;
+        }
+        p.edit().putString("loading", "").apply();
+        return true;
     }
 
     private static void moreTries(SharedPreferences p) {
@@ -69,6 +128,9 @@ final class Online {
 
     static void checkNow(Context ctx) {
         prefs(ctx).edit().putString("error", "").apply();
+        if (OnlineJob.askAgain()) {
+            return; // a new job with the same id would stop the running one, and its download with it
+        }
         schedule(ctx, 0);
     }
 
@@ -130,7 +192,8 @@ final class Online {
         SharedPreferences p = prefs(ctx);
         if ("android.intent.action.MY_PACKAGE_REPLACED".equals(action)) {
             boolean byServer = !p.getString("inst_sha", "").isEmpty();
-            p.edit().putString("progress", "").putString("error", "").putString("hand", "").apply();
+            p.edit().putString("progress", "").putString("error", "").putString("hand", "")
+                    .putString("loading", "").apply();
             if (requested(ctx) && byServer) {
                 // the screen comes back at once and says that the patches are being put in
                 OnlineFw.replaced(ctx);
@@ -153,6 +216,30 @@ final class Online {
         }
     }
 
+    /**
+     * The online part's own diary, the newest 12000 characters: logcat keeps only some minutes, and a slow or broken
+     * update takes longer. It goes into the logs; the server address never does.
+     */
+    static void note(SharedPreferences p, String text) {
+        try {
+            synchronized (Online.class) {
+                String t = text.replace('\n', ' ');
+                String host = OnlineConfig.server().replaceFirst("^https://", "").replaceFirst(":[0-9]+$", "");
+                if (!host.isEmpty()) {
+                    t = t.replace(host, "сервер");
+                }
+                String all = p.getString("diary", "")
+                        + new SimpleDateFormat("dd.MM HH:mm:ss", Locale.ROOT).format(new Date()) + " " + t + "\n";
+                while (all.length() > 12000 && all.indexOf('\n') < all.length() - 1) {
+                    all = all.substring(all.indexOf('\n') + 1);
+                }
+                p.edit().putString("diary", all).apply();
+            }
+        } catch (Throwable ignored) {
+            // only a diary
+        }
+    }
+
     static String mb(long bytes) {
         return String.format(Locale.ROOT, "%d", (bytes + (1 << 19)) >> 20);
     }
@@ -172,6 +259,8 @@ final class Online {
             line = progress;
         } else if ("1".equals(p.getString("reboot_wait", "")) && "installed".equals(state)) {
             line = "Обновление стоит, заработает после перезапуска ГУ";
+        } else if (cancelled(ctx)) {
+            line = "Загрузка отменена. Скачанная часть сохранена, можно продолжить позже";
         } else if (!text.isEmpty()) {
             line = text;
         } else {

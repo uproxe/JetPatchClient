@@ -224,6 +224,9 @@ final class OnlineUpdate {
         if (sha.equals(appSha)) {
             return 30; // already this build; the server learns it on the next round
         }
+        if (Online.cancelled(p, id)) {
+            return 0; // cancelled on the head unit: waits for the user or for another build
+        }
         if (!id.equals(p.getString("hand", ""))) {
             p.edit().putString("hand", "").apply();
         }
@@ -232,6 +235,8 @@ final class OnlineUpdate {
                 ? number(p, "inst_tries") : 0;
         RootShell shell = null;
         boolean started = false;
+        File part = part(ctx, id);
+        long had = -1;
         try {
             if (tries > 0) {
                 shell = OnlineSync.shell(ctx);
@@ -282,23 +287,44 @@ final class OnlineUpdate {
                     }
                 }
             }
-            File part = part(ctx, id);
             final long total = size;
+            if (!Online.startLoad(p, id)) {
+                return 0;
+            }
+            had = part.length();
+            final long from = had;
+            final long began = System.currentTimeMillis();
+            if (had < size) {
+                Online.note(p, "Скачиваю сборку " + version + ": есть " + had + " из " + size + " байт");
+            }
             // a build downloaded for an earlier try is used again, nothing is downloaded twice
             net.download("/api/v1/build/" + id, part, size, new Net.Progress() {
                 long shown = -1;
 
                 @Override
                 public boolean at(long done, long all) {
+                    if (Online.cancelled(p, id)) {
+                        return false;
+                    }
                     long mb = done >> 20;
                     if (mb != shown) {
                         shown = mb;
                         p.edit().putString("progress", "Скачиваю сборку " + version + ": " + Online.mb(done) + " из "
-                                + Online.mb(total) + " МБ").apply();
+                                + Online.mb(total) + " МБ")
+                                .putString("download", version + ": " + done + " из " + total + " байт, за этот заход "
+                                        + (done - from) + " байт за " + (System.currentTimeMillis() - began) / 1000 + " с")
+                                .apply();
                     }
                     return !OnlineJob.stop;
                 }
             });
+            if (had < size) {
+                Online.note(p, "Сборка " + version + " скачана, " + (size - had) + " байт за "
+                        + (System.currentTimeMillis() - began) / 1000 + " с");
+            }
+            if (!Online.endLoad(p, id)) {
+                throw new java.io.IOException("stopped");
+            }
             p.edit().putString("progress", "Проверяю сборку " + version + "…").apply();
             String got = OnlineDevice.digest("SHA-256", part);
             if (!sha.equals(got)) {
@@ -326,6 +352,7 @@ final class OnlineUpdate {
             for (int i = 0; i < 3 && !runs; i++) {
                 runs = String.valueOf(shell.rootText("sh " + OnlineSync.W + "/update.sh")).contains("started");
             }
+            Online.note(p, "Установка сборки " + version + ", попытка " + (tries + 1) + (runs ? ": началась" : ": не запускается"));
             if (!runs) {
                 throw new IllegalStateException("установка на ГУ не запускается");
             }
@@ -333,7 +360,26 @@ final class OnlineUpdate {
             shell = null;
             return follow(ctx, p, version);
         } catch (Throwable t) {
-            boolean adb = adbTrouble(t);
+            if (!started && had >= 0 && Online.cancelled(p, id)) {
+                p.edit().putString("progress", "").putString("error", "").apply();
+                OnlineSync.report(net, "info", "Загрузка сборки " + version + " отменена на ГУ, скачано " + Online.mb(part.length())
+                        + " из " + Online.mb(size) + " МБ");
+                return 0;
+            }
+            Online.note(p, (started ? "Установка прервана: " : "Загрузка прервана: ") + t
+                    + (had >= 0 && !started ? ", скачано " + part.length() + " из " + size + " байт" : ""));
+            if (!started && had >= 0) {
+                // the download was cut by the system's time limit for a job or by the network: what is here is kept and
+                // it goes on from there at once; only a try that brought nothing waits
+                if (OnlineJob.stop) {
+                    return OnlineSync.GO_ON;
+                }
+                if (t instanceof java.io.IOException && !(t instanceof Net.HttpError) && part.length() > had) {
+                    return 10;
+                }
+            }
+            // (an error of the download is never one of ADB, whatever numbers are in its text)
+            boolean adb = (started || had < 0) && adbTrouble(t);
             if (adb) {
                 adbReport(p, net);
             }

@@ -21,10 +21,10 @@ import vad.dashing.winpatch.device.RootShell;
  * sent to it.
  */
 final class OnlineFw {
-    static final String VERSION = "2.0.5";
+    static final String VERSION = "2.0.8";
     /** How the installer is named in the admin panel (the full app reports its bare version). */
     static final String NAME = VERSION + " установщик";
-    static final int CODE = 205;
+    static final int CODE = 208;
     /** What to do by hand when an update does not go in. */
     static final String HAND_HINT = " Или нажмите «Установить вручную».";
     static final String LAUNCHER_BACKUP = "/data/local/tmp/winpatch/backup/Launcher.stock.apk";
@@ -164,12 +164,14 @@ final class OnlineFw {
             {"install.txt", "cat " + W + "/update.log; echo; echo earlier:; cat " + W + "/update.history; echo; cat " + W + "/update.job; echo; ls -la " + W + " " + W + "/backup; "
                     + "df -h /data /data/local/tmp; ps -A 2>/dev/null | grep -i -E \"pm|install|dex2oat\"; "
                     + "for c in setsid nohup md5sum sha256sum; do printf \"%s: \" $c; command -v $c || echo нет; done"},
+            {"online_state.txt", OnlineDevice.ONLINE_LOG},
             {"logcat.txt", "logcat -d -v threadtime -b main -b system -b crash -t 20000"},
     };
 
     /** The installer's logs as one zip (the VIN hidden), for the server or for a folder the user picked. */
     static void collect(SharedPreferences p, RootShell shell, String name, java.io.OutputStream os, String what) throws Exception {
         String vin = OnlineDevice.vin(shell);
+        String before = p.getString("progress", ""); // what the app was doing: the collecting overwrites it
         ZipOutputStream zip = new ZipOutputStream(os);
         try {
             for (int i = 0; i < LOGS.length && !OnlineJob.stop; i++) {
@@ -185,10 +187,11 @@ final class OnlineFw {
                 zip.closeEntry();
             }
             StringBuilder state = new StringBuilder("JetPatch " + VERSION + " (установщик)\n");
-            for (String k : new String[] {"requested", "id", "state", "text", "progress", "error", "fails", "last_ok",
-                    "inst_build", "inst_tries", "inst_at", "inst_said", "adb_said", "logs_root"}) {
+            for (String k : new String[] {"requested", "id", "state", "text", "error", "fails", "last_ok",
+                    "download", "loading", "cancelled", "inst_build", "inst_tries", "inst_at", "inst_said", "adb_said", "logs_root", "hand"}) {
                 state.append(k).append(" = ").append(p.getString(k, "")).append('\n');
             }
+            state.append("progress = ").append(before).append("\n\nжурнал:\n").append(p.getString("diary", ""));
             zip.putNextEntry(new ZipEntry(name + "/00_summary.txt"));
             zip.write(state.toString().getBytes("UTF-8"));
             zip.closeEntry();

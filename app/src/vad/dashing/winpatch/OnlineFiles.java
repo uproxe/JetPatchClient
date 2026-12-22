@@ -195,6 +195,10 @@ final class OnlineFiles {
             clean(dir);
             return true;
         } catch (Throwable t) {
+            Online.note(p, "Отправка файлов прошивки прервана: " + t);
+            if (OnlineJob.stop) {
+                return false; // the confirmed pieces are kept, the next round goes on in a few seconds
+            }
             SharedPreferences.Editor e = p.edit().putString("progress", "")
                     .putString("error", "Файлы прошивки не отправлены: " + msg(t));
             if (t instanceof Net.HttpError && ((Net.HttpError) t).code == 409) {

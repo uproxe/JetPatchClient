@@ -1,6 +1,7 @@
 package vad.dashing.winpatch;
 
 import android.app.job.JobInfo;
+import android.app.job.JobParameters;
 import android.app.job.JobScheduler;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -19,12 +20,15 @@ public class ST {
   static int f, n;
   static void ck(boolean c, String s) { n++; if (!c) f++; System.out.println((c ? "ok   " : "FAIL ") + s); }
 
+  /** Runs once, as soon as the download moves: the system ends the job, the user presses a button. */
+  static volatile Runnable onDownload;
+  static void downloadMoved() { Runnable r = onDownload; onDownload = null; if (r != null) r.run(); }
   static final class Prefs implements SharedPreferences {
     final Map<String, String> m = new HashMap<>();
     public synchronized String getString(String k, String d) { String v = m.get(k); return v == null ? d : v; }
     public Editor edit() { final Map<String, String> ch = new HashMap<>(); return new Editor() {
       public Editor putString(String k, String v) { ch.put(k, v); return this; }
-      public void apply() { synchronized (Prefs.this) { m.putAll(ch); } } }; }
+      public void apply() { synchronized (Prefs.this) { m.putAll(ch); } if (ch.getOrDefault("progress", "").startsWith("Скачиваю")) downloadMoved(); } }; }
   }
   static final class JS extends JobScheduler { final List<JobInfo> jobs = new ArrayList<>();
     public int schedule(JobInfo j) { jobs.add(j); return 1; } public void cancel(int id) {} }
@@ -187,11 +191,71 @@ public class ST {
     byte[] apk = ab.toByteArray();
     String msg = uploadBuild(apk, "unknown-" + md5(launcher).substring(0, 8) + "-" + md5(systemui).substring(0, 8));
     ck(msg.contains("уходит на установку"), "full build uploaded");
-    OnlineSync.run(ctx);
+
+    // a slow internet: the system stops the job after its 10 minutes in the middle of the download
+    onDownload = () -> OnlineJob.stop = true;
+    long next = OnlineSync.run(ctx);
+    long cutAt = partSize(ctx);
+    ck(cutAt > 0 && cutAt < apk.length, "job stopped in the middle of the download: " + cutAt + " of " + apk.length + " kept");
+    ck(next > 0 && next <= 5, "the download goes on in a few seconds, not minutes: " + next + " s");
+    ck(ctx.prefs.getString("error", "").isEmpty() && ctx.prefs.getString("progress", "").startsWith("Скачиваю"),
+        "the screen keeps the download, no error: " + ctx.prefs.getString("progress", "") + " " + ctx.prefs.getString("error", ""));
+    ck(Online.loading(ctx) && !Online.cancelled(ctx), "it can be cancelled in the pause, too");
+    OnlineJob.stop = false;
+    OnlineJob.begin();
+    int before = ctx.js.jobs.size();
+    Online.retryNow(ctx);
+    ck(ctx.js.jobs.size() == before, "«Проверить сейчас» during a download does not stop it");
+    ck(OnlineJob.end(900) == OnlineSync.GO_ON, "the check asked for comes right after that round");
+    Online.retryNow(ctx);
+    ck(ctx.js.jobs.size() == before + 1, "«Проверить сейчас» without a running round starts one");
+
+    // the same through the job itself: other jobs that come meanwhile are put off, not lost, and do not cut the download
+    android.app.Service.app = ctx;
+    OnlineJob job = new OnlineJob();
+    JobParameters sync = new JobParameters(Online.JOB_SYNC), watch = new JobParameters(Online.JOB_WATCH);
+    before = ctx.js.jobs.size();
+    boolean[] second = new boolean[2];
+    onDownload = () -> { second[0] = job.onStartJob(sync); second[1] = job.onStartJob(watch); job.onStopJob(sync); };
+    ck(job.onStartJob(sync), "job started");
+    for (int i = 0; i < 100 && ctx.js.jobs.size() < before + 2; i++) Thread.sleep(100);
+    Thread.sleep(300);
+    List<JobInfo> later = ctx.js.jobs.subList(before, ctx.js.jobs.size());
+    ck(!second[0] && !second[1] && later.size() == 2 && later.get(0).id == Online.JOB_WATCH && later.get(0).latency == 60000,
+        "the crash check that came during the download runs a minute later");
+    ck(later.get(1).id == Online.JOB_SYNC && later.get(1).latency == OnlineSync.GO_ON * 1000 && later.get(1).network,
+        "stopped by the system: the next job goes on in 3 seconds");
+    ck(partSize(ctx) > cutAt && partSize(ctx) < apk.length, "and it had moved on: " + partSize(ctx));
+    ck(ctx.prefs.getString("diary", "").contains("Система остановила фоновую задачу"), "the diary for the logs says that the system stopped it");
+    OnlineJob.stop = false;
+
+    // «Отменить загрузку» in the middle of the download: nothing starts it again but the user
     File installed = new File(wp, "installed.apk");
+    onDownload = () -> Online.cancel(ctx);
+    next = OnlineSync.run(ctx);
+    ck(!installed.exists() && partSize(ctx) >= cutAt && partSize(ctx) < apk.length, "cancelled: the download stops, what is here is kept: " + partSize(ctx));
+    ck(next >= 30 && !Online.loading(ctx) && Online.cancelled(ctx) && ctx.prefs.getString("error", "").isEmpty()
+        && Online.buttonText(ctx).contains("Загрузка отменена"), "the screen says so, no error: " + Online.buttonText(ctx));
+    ck(get("/admin/device/" + id).contains("отменена на ГУ"), "the admin sees that it was cancelled on the head unit");
+    long cancelledAt = partSize(ctx);
+    OnlineSync.run(ctx);
+    Online.checkNow(ctx);
+    Online.onBoot(ctx, "android.intent.action.BOOT_COMPLETED");
+    OnlineSync.run(ctx);
+    ck(!installed.exists() && partSize(ctx) == cancelledAt && Online.cancelled(ctx), "neither the next checks nor a restart of the head unit start it again");
+    Online.cancel(ctx);
+    ck(Online.cancelled(ctx), "a second press changes nothing");
+    Online.retryNow(ctx);
+    ck(Online.loading(ctx) && !Online.cancelled(ctx), "«Продолжить загрузку»: goes on from there");
+    OnlineSync.run(ctx);
     for (int i = 0; i < 50 && !installed.isFile(); i++) Thread.sleep(200);
     Thread.sleep(500);
     ck(installed.isFile() && md5(java.nio.file.Files.readAllBytes(installed.toPath())).equals(md5(apk)), "full build handed to pm by a job of its own");
+    ck(!Online.loading(ctx), "an install that has begun cannot be cancelled");
+    long rest = -1;
+    Matcher dm = Pattern.compile("за этот заход (\\d+) байт").matcher(ctx.prefs.getString("download", ""));
+    if (dm.find()) rest = Long.parseLong(dm.group(1));
+    ck(rest > 0 && rest <= apk.length - cancelledAt, "only the rest was downloaded: " + ctx.prefs.getString("download", ""));
     File ulogFile = new File(wp, "update.log");
     String ulog = "";
     for (int i = 0; i < 50 && !(ulog = ulogFile.isFile() ? new String(java.nio.file.Files.readAllBytes(ulogFile.toPath()), "UTF-8") : "").contains("\nexit "); i++) Thread.sleep(100);
@@ -261,9 +325,16 @@ public class ST {
         }
     }
     ck(logs.contains("[persist.adayo.vinConfig]: [*************7777]") && !logs.contains("LVVDB21B0RD077777"), "VIN hidden in the logs");
-
+    ck(logs.contains("Загрузка отменена на ГУ") && logs.contains("Загрузка продолжена на ГУ") && logs.contains("Установка сборки")
+        && !logs.contains("127.0.0.1"), "the logs tell the story of the update, without the server address");
 
     System.out.println(f == 0 ? "ALL OK (" + n + ")" : "FAILED " + f + " of " + n);
+  }
+
+  /** Bytes of the build downloaded so far; -1: none, or more than one file. */
+  static long partSize(Ctx ctx) {
+    File[] parts = new File(ctx.getFilesDir(), "online").listFiles((d, n) -> n.startsWith("build-"));
+    return parts != null && parts.length == 1 ? parts[0].length() : -1;
   }
 
   static long PID(Process p) throws Exception { return (Long) Process.class.getMethod("pid").invoke(p); }

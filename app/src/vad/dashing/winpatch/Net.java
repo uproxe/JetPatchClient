@@ -205,7 +205,7 @@ final class Net {
         if (have == total) {
             return;
         }
-        HttpsURLConnection c = open("GET", path, 120000);
+        HttpsURLConnection c = open("GET", path, 30000);
         try {
             if (have > 0) {
                 c.setRequestProperty("Range", "bytes=" + have + "-");

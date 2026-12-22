@@ -15,6 +15,9 @@ import vad.dashing.winpatch.device.RootShell;
 final class OnlineSync {
     static final String W = "/data/local/tmp/winpatch";
 
+    /** Seconds until a round stopped by the system (its time limit, a lost network) goes on from the same place. */
+    static final long GO_ON = 3;
+
     private OnlineSync() {
     }
 
@@ -129,13 +132,22 @@ final class OnlineSync {
                 p.edit().putString("id", "").putString("state", "").putString("text", "Отправляю заявку заново…").apply();
                 return 60;
             }
+            Online.note(p, "Сервер ответил: " + e.getMessage());
             return failed(p, "Сервер ответил ошибкой " + e.code);
         } catch (Throwable e) {
+            Online.note(p, "Нет связи с сервером: " + e);
             return failed(p, "Нет связи с сервером, повторю позже");
         }
         String state = Json.str(st, "state");
+        String was = p.getString("state", "") + p.getString("text", "") + p.getString("error", "");
+        if (!was.equals(state + Json.str(st, "text"))) {
+            Online.note(p, "Сервер: " + state + ", " + Json.str(st, "text"));
+        }
         p.edit().putString("state", state).putString("text", Json.str(st, "text")).putString("error", "")
                 .putString("fails", "0").putString("last_ok", String.valueOf(System.currentTimeMillis())).apply();
+        if (!"update".equals(state)) {
+            p.edit().putString("loading", "").apply();
+        }
         long poll = Math.max(30, Math.min(6 * 3600, Json.num(st, "poll")));
         sendUnsent(net, p);
 
@@ -146,7 +158,7 @@ final class OnlineSync {
             if (OnlineFiles.send(ctx, p, net)) {
                 return 30;
             }
-            return Math.min(poll, 300);
+            return OnlineJob.stop ? GO_ON : Math.min(poll, 300);
         }
         if ("update".equals(state) && !OnlineJob.stop) {
             Map<String, Object> b = Json.obj(st, "build");
@@ -159,7 +171,7 @@ final class OnlineSync {
             OnlineUpdate.cleanup(ctx);
             OnlineFw.afterUpdate(ctx, p, net, appSha);
         }
-        return poll;
+        return OnlineJob.stop ? GO_ON : poll;
     }
 
     /** Sends a zip of logs asked for in the admin panel. */
