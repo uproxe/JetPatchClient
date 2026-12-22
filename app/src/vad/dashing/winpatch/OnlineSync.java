@@ -37,7 +37,23 @@ final class OnlineSync {
         n.token = Online.token(p);
         String id = p.getString("id", "");
         n.id = id.isEmpty() ? null : id;
+        n.unsent = p;
         return n;
+    }
+
+    /** Reports that did not reach the server earlier. */
+    private static void sendUnsent(Net net, SharedPreferences p) {
+        String all = p.getString("unsent", "");
+        if (all.isEmpty()) {
+            return;
+        }
+        p.edit().putString("unsent", "").apply();
+        for (String line : all.split("\n")) {
+            int i = line.indexOf('|');
+            if (i > 0) {
+                report(net, line.substring(0, i), line.substring(i + 1));
+            }
+        }
     }
 
     static void report(Net net, String kind, String text) {
@@ -46,8 +62,15 @@ final class OnlineSync {
             m.put("kind", kind);
             m.put("text", text);
             net.call("POST", "/api/v1/report", m);
-        } catch (Throwable ignored) {
-            // the history misses a line
+        } catch (Throwable t) {
+            // kept for the next round, the newest 6000 characters
+            if (net.unsent != null) {
+                String all = net.unsent.getString("unsent", "") + kind + "|" + text.replace('\n', ' ') + "\n";
+                while (all.length() > 6000 && all.indexOf('\n') < all.length() - 1) {
+                    all = all.substring(all.indexOf('\n') + 1);
+                }
+                net.unsent.edit().putString("unsent", all).apply();
+            }
         }
     }
 
@@ -84,6 +107,13 @@ final class OnlineSync {
         SharedPreferences p = Online.prefs(ctx);
         Net net = net(p);
         String appSha = OnlineDevice.appSha(ctx, p);
+        if (!appSha.isEmpty() && appSha.equals(p.getString("inst_sha", ""))) {
+            // first round of a version the server has just installed: its patches first, the server is told after that
+            p.edit().putString("inst_sha", "").apply();
+            OnlineUpdate.cleanup(ctx);
+            OnlineFw.afterUpdate(ctx, p, net, appSha);
+        }
+        OnlineFw.settled();
         Map<String, Object> st;
         try {
             if (net.id == null) {
@@ -107,6 +137,7 @@ final class OnlineSync {
         p.edit().putString("state", state).putString("text", Json.str(st, "text")).putString("error", "")
                 .putString("fails", "0").putString("last_ok", String.valueOf(System.currentTimeMillis())).apply();
         long poll = Math.max(30, Math.min(6 * 3600, Json.num(st, "poll")));
+        sendUnsent(net, p);
 
         if (Json.bool(st, "upload_logs") && !OnlineJob.stop) {
             OnlineFw.sendLogs(ctx, p, net);

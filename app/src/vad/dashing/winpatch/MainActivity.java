@@ -3,6 +3,7 @@ package vad.dashing.winpatch;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
@@ -16,7 +17,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * JetPatch installer: «Запросить установку» and «Перезагрузить ГУ». After the request is approved the JetPatch build
+ * JetPatch installer: «Запросить установку», «Перезагрузить ГУ» and, when a build does not go in, «Установить вручную». After the request is approved the JetPatch build
  * for this head unit's firmware comes from the server and replaces this app; logs are asked for from the server.
  */
 public final class MainActivity extends Activity {
@@ -28,6 +29,7 @@ public final class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private TextView status;
     private Button button;
+    private Button hand;
     private Button reboot;
     private float dp = 1f;
     private boolean shown;
@@ -109,6 +111,24 @@ public final class MainActivity extends Activity {
                 click();
             }
         });
+        hand = new Button(this);
+        hand.setAllCaps(false);
+        hand.setTextSize(2, 18);
+        hand.setTextColor(0xff06121a);
+        hand.setBackground(round(PRIMARY));
+        hand.setPadding(px(18), px(16), px(18), px(16));
+        hand.setText("Установить вручную");
+        hand.setVisibility(View.GONE);
+        LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hl.setMargins(0, px(12), 0, 0);
+        root.addView(hand, hl);
+        hand.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                HandInstall.start(getApplicationContext());
+                render();
+            }
+        });
         reboot = new Button(this);
         reboot.setAllCaps(false);
         reboot.setTextSize(2, 16);
@@ -127,9 +147,17 @@ public final class MainActivity extends Activity {
         });
         setContentView(scroll);
         render();
+        HandInstall.answer(this, getIntent());
         if (Online.requested(this)) {
             Online.checkNow(this);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        HandInstall.answer(this, i);
+        render();
     }
 
     private void click() {
@@ -137,7 +165,7 @@ public final class MainActivity extends Activity {
             return;
         }
         if (Online.requested(this)) {
-            Online.checkNow(this);
+            Online.retryNow(this);
             render();
             return;
         }
@@ -187,6 +215,8 @@ public final class MainActivity extends Activity {
         }
         String t = Online.buttonText(this);
         status.setText(t.startsWith("Обновления: ") ? t.substring(12) : t);
+        hand.setVisibility(HandInstall.build(this) != null ? View.VISIBLE : View.GONE);
+        hand.setEnabled(!HandInstall.busy);
         button.setText(Online.requested(this) ? "Проверить сейчас" : "Запросить установку");
     }
 

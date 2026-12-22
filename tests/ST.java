@@ -96,6 +96,8 @@ public class ST {
     base = System.getProperty("jps.url"); pass = System.getProperty("jps.pass");
     File work = new File(System.getProperty("adb.work")); File wp = new File(work, "wp"); File adbLog = new File(System.getProperty("adb.log"));
     java.lang.reflect.Field pf = RootShell.class.getDeclaredField("port"); pf.setAccessible(true); pf.setInt(null, Integer.getInteger("adb.port"));
+    OnlineUpdate.lookMs = 150;
+    File pmLog = new File(work, "pm.log");
     File root = new File("data").getAbsoluteFile();
     Ctx ctx = new Ctx(new File(root, "app"));
     ctx.code = write(new File(root, "app/base.apk"), rnd(99_000, 4)).getPath();
@@ -138,7 +140,7 @@ public class ST {
     ck("pending".equals(ctx.prefs.getString("state", "")), "request sent from the installer");
     login();
     String page = get("/admin/device/" + id);
-    ck(page.contains("7777") && !page.contains("LVVDB21B0RD077777") && page.contains("2.0.0 установщик"),
+    ck(page.contains("7777") && !page.contains("LVVDB21B0RD077777") && page.contains(OnlineFw.NAME),
         "admin sees only the last 4 characters of the VIN (read through adbd) and the installer version");
     act(id, "approve");
     OnlineSync.run(ctx);
@@ -189,21 +191,29 @@ public class ST {
     File installed = new File(wp, "installed.apk");
     for (int i = 0; i < 50 && !installed.isFile(); i++) Thread.sleep(200);
     Thread.sleep(500);
-    ck(installed.isFile() && md5(java.nio.file.Files.readAllBytes(installed.toPath())).equals(md5(apk)), "full build handed to pm install -r -d by a detached shell");
+    ck(installed.isFile() && md5(java.nio.file.Files.readAllBytes(installed.toPath())).equals(md5(apk)), "full build handed to pm by a job of its own");
     File ulogFile = new File(wp, "update.log");
     String ulog = "";
     for (int i = 0; i < 50 && !(ulog = ulogFile.isFile() ? new String(java.nio.file.Files.readAllBytes(ulogFile.toPath()), "UTF-8") : "").contains("\nexit "); i++) Thread.sleep(100);
-    ck(ulog.startsWith("start") && ulog.contains("Success") && ulog.contains("\nexit 0"), "install log on the head unit: start, what pm said, exit code");
+    ck(ulog.startsWith("start") && ulog.contains("\ncreate: Success") && ulog.contains("\nwrite: Success") && ulog.contains("\ncommit ") && ulog.contains("\nexit 0"),
+        "install log on the head unit: start, each step and what pm said, exit code");
+    ck(!new String(java.nio.file.Files.readAllBytes(pmLog.toPath()), "UTF-8").contains("install\n"), "installed through a session, not in one step");
     ck(!new File(wp, "update.apk").exists(), "the copy handed to pm is removed after the install");
     File[] kept = new File(ctx.getFilesDir(), "online").listFiles((d, n) -> n.startsWith("build-"));
     ck(kept != null && kept.length == 1 && kept[0].length() == apk.length, "the download is kept until the new version reports itself");
 
     // the package manager is still at work: nothing new is started
     installed.delete();
-    write(ulogFile, "start 1\n".getBytes("UTF-8"));
-    OnlineSync.run(ctx);
-    Thread.sleep(1500);
-    ck(!installed.exists() && ctx.prefs.getString("progress", "").contains("система ещё устанавливает"), "pm still installing: wait, no second install");
+    write(ulogFile, "start 1\ncreate: Success\ncommit 1\n".getBytes("UTF-8"));
+    Process busy = new ProcessBuilder("sh", "-c", "sleep 60; true", "update.job").start();
+    write(new File(wp, "update.pid"), (PID(busy) + "\n").getBytes("UTF-8"));
+    Thread round = new Thread(() -> { try { OnlineSync.run(ctx); } catch (Exception e) { e.printStackTrace(); } });
+    round.start();
+    Thread.sleep(2500);
+    ck(round.isAlive() && !installed.exists() && ctx.prefs.getString("progress", "").contains("система устанавливает"), "pm still installing: follows it, no second install: " + ctx.prefs.getString("progress", ""));
+    busy.destroy();
+    round.join(10000);
+    ck(!round.isAlive() && !installed.exists(), "the job broke off: the round ends");
 
     // the install finished but this app was not replaced: what pm said goes to the admin, the same download is installed again
     write(ulogFile, "start 1\nFailure [INSTALL_FAILED_TEST]\nexit 1\n".getBytes("UTF-8"));
@@ -220,10 +230,12 @@ public class ST {
     OnlineSync.run(ctx);
     Thread.sleep(800);
     ck(!installed.exists() && ctx.prefs.getString("error", "").contains("не ставится"), "same app after three failed tries: stops");
+    write(new File(work, "no-sessions"), new byte[0]);
     ctx.code = write(new File(root, "app/by-hand.apk"), rnd(5000, 21)).getPath();
     OnlineSync.run(ctx);
     for (int i = 0; i < 50 && !installed.isFile(); i++) Thread.sleep(200);
     ck(installed.isFile() && "1".equals(ctx.prefs.getString("inst_tries", "")), "app put in by hand: the tries start over and the build is installed");
+    ck(new String(java.nio.file.Files.readAllBytes(pmLog.toPath()), "UTF-8").endsWith("install-create\ninstall\n"), "no install session: the build goes in in one step");
 
     // the new version reports itself: the kept download goes
     File self = write(new File(root, "app/base.apk"), apk);
@@ -253,6 +265,8 @@ public class ST {
 
     System.out.println(f == 0 ? "ALL OK (" + n + ")" : "FAILED " + f + " of " + n);
   }
+
+  static long PID(Process p) throws Exception { return (Long) Process.class.getMethod("pid").invoke(p); }
 
   static byte[] Files_manifest(String apk) throws Exception {
     try (ZipFile z = new ZipFile(apk)) { ZipEntry e = z.getEntry("AndroidManifest.xml"); ByteArrayOutputStream b = new ByteArrayOutputStream(); InputStream in = z.getInputStream(e); byte[] buf = new byte[65536]; int k; while ((k = in.read(buf)) > 0) b.write(buf, 0, k); return b.toByteArray(); }

@@ -8,37 +8,191 @@ import vad.dashing.winpatch.device.RootShell;
 
 /**
  * A build assigned in the admin panel: downloaded (continuing after a broken connection), checked against its
- * SHA-256 and installed over this app by the system package manager. The install outlives this process (the app is
- * replaced); the new version reports itself on its first round and the downloaded copy is removed then. While the
- * package manager is still working nothing new is started; a failed install is retried from the same download.
- * Three failed installs of one build stop the tries.
+ * SHA-256 and installed over this app by the system package manager. The install runs as a job of its own on the head
+ * unit (update.job, started by update.sh) and outlives this process, because the app is replaced: the file is streamed
+ * into an install session, so nothing has to read it from the app's side, and the plain "pm install" is the fallback.
+ * update.log says how far the job got; while it works this app only follows it and shows the step and the seconds. The
+ * new version puts its patches in, reports itself on its first round and the downloaded copy is removed then. A failed
+ * install is retried from the same download; three failed installs of one build stop the tries until the next start of
+ * the head unit or a press of the button.
  */
 final class OnlineUpdate {
     static final String APK = OnlineSync.W + "/update.apk";
     static final String LOG = OnlineSync.W + "/update.log";
+    /** The logs of earlier installs, the newest 20000 bytes. */
+    static final String HISTORY = OnlineSync.W + "/update.history";
+    static final String JOB = OnlineSync.W + "/update.job";
+    static final String PID = OnlineSync.W + "/update.pid";
+    /** update.log and a last line "#alive" while the job runs. */
+    static final String LOOK = "cat " + LOG + " 2>/dev/null; P=$(cat " + PID + " 2>/dev/null); "
+            + "if [ -n \"$P\" ] && grep -q update.job /proc/$P/cmdline 2>/dev/null; then echo; echo \"#alive\"; fi";
+    /** Pause between two looks at the job. */
+    static long lookMs = 3000;
+    /** A job that works longer than this hangs. */
+    static long stuckMs = 10 * 60 * 1000L;
+
+    /** What {@link #LOOK} says: no job seen, working, installed, refused by the system, broken off. */
+    static final int NONE = 0;
+    static final int WORKING = 1;
+    static final int DONE = 2;
+    static final int FAILED = 3;
+    static final int GONE = 4;
 
     private OnlineUpdate() {
     }
 
-    /**
-     * The install outlives this app (setsid/nohup). update.log on the head unit says how far it got: "start", what
-     * the package manager answered and "exit N" once it has finished.
-     */
-    static String installScript() {
-        String job = "'echo start $(date +%s) > " + LOG + "; df /data >> " + LOG + " 2>&1; sleep 2; pm install -r -d "
-                + APK + " >> " + LOG + " 2>&1; echo exit $? >> " + LOG + "; rm -f " + APK + "'";
-        return "rm -f " + LOG + "\n"
-                + "if command -v setsid >/dev/null 2>&1; then\n"
-                + "  setsid sh -c " + job + " </dev/null >/dev/null 2>&1 &\n"
-                + "else\n"
-                + "  nohup sh -c " + job + " </dev/null >/dev/null 2>&1 &\n"
+    /** The job itself: every step is written to update.log; {@code size} = bytes of update.apk. */
+    static String jobScript(long size) {
+        // out of the app's control groups first: the system ends everything in them when it replaces the app
+        return "echo $$ > " + PID + "\n"
+                + "for g in /acct /dev/memcg /dev/memcg/apps; do\n"
+                + "  if [ -e $g/cgroup.procs ]; then echo $$ > $g/cgroup.procs; fi\n"
+                + "done\n"
+                + "L=" + LOG + "\n"
+                + "A=" + APK + "\n"
+                + "echo \"start $(date +%s) up $(cut -d. -f1 /proc/uptime)\" > $L\n"
+                + "df /data >> $L 2>&1\n"
+                + "R=$(pm install-create -r -d -S " + size + " 2>&1)\n"
+                + "echo \"create: $R\" >> $L\n"
+                + "S=${R##*\\[}\n"
+                + "S=${S%%]*}\n"
+                + "case \"$S\" in ''|*[!0-9]*) S= ;; esac\n"
+                + "W=\n"
+                + "if [ -n \"$S\" ]; then\n"
+                + "  W=$(pm install-write -S " + size + " $S base.apk $A 2>&1)\n"
+                + "  echo \"write: $W\" >> $L\n"
                 + "fi\n"
-                + "echo started\n";
+                + "case \"$W\" in\n"
+                + "  Success*)\n"
+                + "    echo \"commit $(date +%s)\" >> $L\n"
+                + "    pm install-commit $S >> $L 2>&1\n"
+                + "    E=$?\n"
+                + "    ;;\n"
+                + "  *)\n"
+                + "    if [ -n \"$S\" ]; then pm install-abandon $S > /dev/null 2>&1; fi\n"
+                + "    echo \"one step $(date +%s)\" >> $L\n"
+                + "    pm install -r -d $A >> $L 2>&1\n"
+                + "    E=$?\n"
+                + "    ;;\n"
+                + "esac\n"
+                + "echo \"exit $E\" >> $L\n"
+                + "rm -f $A " + PID + "\n";
     }
 
-    /** True when update.log shows an install that started and has not finished yet. */
-    static boolean stillInstalling(String log) {
-        return log != null && log.startsWith("start") && !log.contains("\nexit ");
+    /** Starts the job on its own and waits up to 10 s until it has written its first line. */
+    static String startScript() {
+        return "trap '' HUP\n"
+                + "if [ -f " + LOG + " ]; then\n"
+                + "  { tail -c 20000 " + HISTORY + " 2>/dev/null; echo; cat " + LOG + "; } > " + HISTORY + ".new\n"
+                + "  mv -f " + HISTORY + ".new " + HISTORY + "\n"
+                + "fi\n"
+                + "rm -f " + LOG + " " + PID + "\n"
+                + "if command -v setsid >/dev/null 2>&1; then\n"
+                + "  setsid sh " + JOB + " </dev/null >/dev/null 2>&1 &\n"
+                + "else\n"
+                + "  sh " + JOB + " </dev/null >/dev/null 2>&1 &\n"
+                + "fi\n"
+                + "i=0\n"
+                + "while [ ! -s " + LOG + " ] && [ $i -lt 40 ]; do\n"
+                + "  sleep 0.25 2>/dev/null || sleep 1\n"
+                + "  i=$((i+1))\n"
+                + "done\n"
+                + "if [ -s " + LOG + " ]; then echo started; else echo silent; fi\n";
+    }
+
+    static int state(String look) {
+        String s = look == null ? "" : look.trim();
+        int e = s.indexOf("\nexit ");
+        if (e >= 0) {
+            return s.startsWith("exit 0", e + 1) ? DONE : FAILED;
+        }
+        if (s.endsWith("#alive")) {
+            return WORKING;
+        }
+        return s.isEmpty() ? NONE : GONE;
+    }
+
+    /** The step the job is at, for the screen. */
+    static String step(String look) {
+        String s = look == null ? "" : look;
+        if (s.contains("\ncommit ") || s.contains("\none step ")) {
+            return "система устанавливает";
+        }
+        return s.contains("\ncreate: ") ? "передаю файл системе" : "готовлю";
+    }
+
+    static String brief(String look) {
+        String s = (look == null ? "" : look).replace("#alive", "").trim();
+        return s.isEmpty() ? "нет ответа установщика" : s;
+    }
+
+    static int number(SharedPreferences p, String key) {
+        try {
+            return Integer.parseInt(p.getString(key, "0"));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Follows a running job and shows its step until this app is replaced. Returns the seconds until the next round
+     * when it is not: the job ended, broke off or hangs (the next round says why).
+     */
+    static long follow(Context ctx, SharedPreferences p, String version) {
+        long at = System.currentTimeMillis();
+        try {
+            at = Long.parseLong(p.getString("inst_at", "0"));
+        } catch (NumberFormatException ignored) {
+            // from now
+        }
+        long from = System.currentTimeMillis();
+        long done = 0;
+        int misses = 0;
+        RootShell shell = null;
+        try {
+            while (!OnlineJob.stop) {
+                String look;
+                try {
+                    if (shell == null) {
+                        shell = OnlineSync.shell(ctx);
+                    }
+                    look = shell.rootText(LOOK);
+                    misses = 0;
+                } catch (Throwable t) {
+                    misses++;
+                    OnlineSync.close(shell);
+                    shell = null;
+                    look = null;
+                }
+                long now = System.currentTimeMillis();
+                if (look != null) {
+                    int st = state(look);
+                    if (st == DONE) {
+                        // the system replaces the app a moment after it says so
+                        if (done == 0) {
+                            done = now;
+                        } else if (now - done > lookMs * 10) {
+                            return 5;
+                        }
+                    } else if (st != WORKING && now - from > lookMs * 5) {
+                        return 5;
+                    }
+                    p.edit().putString("progress", "Ставлю сборку " + version + ": " + step(look) + "… "
+                            + Math.max(0, now - at) / 1000 + " с").apply();
+                } else if (misses >= 5) {
+                    return 30;
+                }
+                if (now - at > stuckMs) {
+                    return 5;
+                }
+                Thread.sleep(lookMs);
+            }
+            return 30;
+        } catch (InterruptedException e) {
+            return 30;
+        } finally {
+            OnlineSync.close(shell);
+        }
     }
 
     /** The downloaded build, kept until the new version reports itself. */
@@ -70,44 +224,49 @@ final class OnlineUpdate {
         if (sha.equals(appSha)) {
             return 30; // already this build; the server learns it on the next round
         }
-        int tries = 0;
-        // tries count only while the same app keeps failing: an app put in by hand starts over
-        if (id.equals(p.getString("inst_build", "")) && appSha.equals(p.getString("inst_app", ""))) {
-            try {
-                tries = Integer.parseInt(p.getString("inst_tries", "0"));
-            } catch (NumberFormatException ignored) {
-                // 0
-            }
+        if (!id.equals(p.getString("hand", ""))) {
+            p.edit().putString("hand", "").apply();
         }
+        // tries count only while the same app keeps failing: an app put in by hand starts over
+        int tries = id.equals(p.getString("inst_build", "")) && appSha.equals(p.getString("inst_app", ""))
+                ? number(p, "inst_tries") : 0;
         RootShell shell = null;
+        boolean started = false;
         try {
             if (tries > 0) {
                 shell = OnlineSync.shell(ctx);
-                String log = shell.rootText("cat " + LOG + " 2>/dev/null");
-                OnlineSync.close(shell);
-                shell = null;
-                log = log == null ? "" : log.trim();
+                String log = shell.rootText(LOOK);
                 long at = 0;
                 try {
                     at = Long.parseLong(p.getString("inst_at", "0"));
                 } catch (NumberFormatException ignored) {
                     // 0
                 }
-                if (stillInstalling(log) && System.currentTimeMillis() - at < 15 * 60 * 1000L) {
-                    // the package manager is still at it: a large build takes a while on this head unit
-                    p.edit().putString("progress", "Ставлю сборку " + version + "… система ещё устанавливает").apply();
-                    return 60;
+                int st = state(log);
+                boolean stuck = st == WORKING && System.currentTimeMillis() - at > stuckMs;
+                if (st == WORKING && !stuck) {
+                    OnlineSync.close(shell);
+                    shell = null;
+                    return follow(ctx, p, version);
                 }
+                if (stuck) {
+                    log = log + "\n" + shell.rootText("ps -A 2>/dev/null | grep -i -E \"dex2oat|installd| pm| cmd\"; "
+                            + "P=$(cat " + PID + "); kill -9 $P 2>/dev/null; rm -f " + PID);
+                }
+                OnlineSync.close(shell);
+                shell = null;
                 // the previous install of this build did not replace the app: say why, once per try
-                String said = p.getString("inst_said", "");
-                if (!said.equals(id + ":" + tries)) {
-                    OnlineSync.report(net, "error", "Сборка " + version + " не встала (попытка " + tries + "): "
-                            + (log.isEmpty() ? "нет ответа установщика" : log));
-                    p.edit().putString("inst_said", id + ":" + tries).apply();
+                if (!p.getString("inst_said", "").equals(id + ":" + tries)) {
+                    OnlineSync.report(net, "error", "Сборка " + version + " не встала (попытка " + tries + ", "
+                            + (stuck ? "зависла" : st == GONE ? "установка прервана"
+                            : st == DONE ? "система ответила «готово», но программа не заменилась"
+                            : st == NONE ? "установка не началась" : "отказ системы") + "): " + brief(log));
+                    p.edit().putString("inst_said", id + ":" + tries).putString("hand", id).apply();
                 }
                 if (tries >= 3) {
                     p.edit().putString("progress", "").putString("error", "Сборка " + version
-                            + " не ставится. Нажмите «Собрать логи» и пришлите их.").apply();
+                            + " не ставится, причина отправлена на сервер. Попробую ещё раз после перезагрузки ГУ."
+                            + OnlineFw.HAND_HINT).apply();
                     return 6 * 3600;
                 }
             }
@@ -147,12 +306,13 @@ final class OnlineUpdate {
                 throw new IllegalStateException("сборка скачалась с ошибкой, скачаю заново");
             }
             String md5 = OnlineDevice.digest("MD5", part);
-            p.edit().putString("progress", "Ставлю сборку " + version + "…").putString("inst_build", id)
-                    .putString("inst_tries", String.valueOf(tries + 1)).putString("inst_at", String.valueOf(System.currentTimeMillis()))
-                    .putString("inst_app", appSha)
-                    .apply();
-            OnlineSync.report(net, "info", "Ставлю сборку " + version);
+            started = true;
+            p.edit().putString("progress", "Ставлю сборку " + version + ": готовлю…").apply();
             shell = OnlineSync.shell(ctx);
+            p.edit().putString("inst_build", id).putString("inst_tries", String.valueOf(tries + 1))
+                    .putString("inst_at", String.valueOf(System.currentTimeMillis())).putString("inst_app", appSha)
+                    .putString("inst_said", "").putString("inst_sha", sha).apply();
+            OnlineSync.report(net, "info", "Ставлю сборку " + version + (tries > 0 ? " (попытка " + (tries + 1) + ")" : ""));
             shell.rootText("mkdir -p " + OnlineSync.W + " && cat " + part.getAbsolutePath() + " > " + APK + " && chmod 644 " + APK);
             // md5sum is on every firmware (sha256sum is not)
             String check = shell.rootText("md5sum " + APK + " 2>/dev/null");
@@ -160,15 +320,51 @@ final class OnlineUpdate {
                 throw new IllegalStateException("не удалось подготовить сборку к установке (копия не совпала: "
                         + (check == null || check.trim().isEmpty() ? "нет md5sum" : check.trim()) + ")");
             }
-            shell.writeFile(OnlineSync.W + "/update.sh", installScript().getBytes("UTF-8"));
-            shell.rootText("sh " + OnlineSync.W + "/update.sh");
-            // this process is replaced in a minute or two; if not, the next round tells what went wrong
-            return 120;
+            shell.writeFile(JOB, jobScript(size).getBytes("UTF-8"));
+            shell.writeFile(OnlineSync.W + "/update.sh", startScript().getBytes("UTF-8"));
+            boolean runs = false;
+            for (int i = 0; i < 3 && !runs; i++) {
+                runs = String.valueOf(shell.rootText("sh " + OnlineSync.W + "/update.sh")).contains("started");
+            }
+            if (!runs) {
+                throw new IllegalStateException("установка на ГУ не запускается");
+            }
+            OnlineSync.close(shell);
+            shell = null;
+            return follow(ctx, p, version);
         } catch (Throwable t) {
-            p.edit().putString("progress", "").putString("error", "Обновление: " + OnlineFiles.msg(t)).apply();
-            return 300;
+            boolean adb = adbTrouble(t);
+            if (adb) {
+                adbReport(p, net);
+            }
+            p.edit().putString("progress", "").putString("error", adb
+                    ? "Магнитола не включает ADB, без него не поставить. Повторю через минуту. Если не поможет, перезагрузите ГУ."
+                    : "Обновление: " + OnlineFiles.msg(t))
+                    .putString("hand", started ? id : p.getString("hand", "")).apply();
+            return adb ? 60 : 300;
         } finally {
             OnlineSync.close(shell);
         }
+    }
+
+    /** The head unit's own ADB, which gives root, did not answer. */
+    static boolean adbTrouble(Throwable t) {
+        String m = String.valueOf(t.getMessage());
+        return t instanceof java.io.IOException && (m.contains("ADB") || m.contains("5555"));
+    }
+
+    /** Tells the server once per start of the head unit what its ADB switches say. */
+    static void adbReport(SharedPreferences p, Net net) {
+        String boot = Online.bootId();
+        if (!boot.isEmpty() && boot.equals(p.getString("adb_said", ""))) {
+            return;
+        }
+        StringBuilder b = new StringBuilder("ADB магнитолы не включился:");
+        for (String k : new String[] {"init.svc.adbd", "sys.usb.config", "sys.usb.state", "persist.sys.usb.config",
+                "persist.adb.tcp.port", "service.adb.tcp.port"}) {
+            b.append(' ').append(k).append('=').append(OnlineDevice.sysprop(k));
+        }
+        OnlineSync.report(net, "error", b.toString());
+        p.edit().putString("adb_said", boot).apply();
     }
 }

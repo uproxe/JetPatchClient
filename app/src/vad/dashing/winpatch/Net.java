@@ -45,6 +45,8 @@ final class Net {
     private final SSLSocketFactory factory;
     String id;
     String token;
+    /** Where reports that could not be sent wait (null: they are dropped). */
+    android.content.SharedPreferences unsent;
 
     Net(String base, final String pin) throws Exception {
         this.base = base;

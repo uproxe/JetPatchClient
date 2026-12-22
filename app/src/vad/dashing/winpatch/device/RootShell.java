@@ -11,6 +11,7 @@ import java.io.OutputStream;
 import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.KeyFactory;
@@ -23,6 +24,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
 
 /**
@@ -35,6 +37,9 @@ public final class RootShell implements AutoCloseable {
 
     public static final class Companion {
         public final RootShell open(File keys, String name) throws Exception {
+            if (!portOpen()) {
+                enableTcpAdb();
+            }
             RootShell s = new RootShell();
             try {
                 s.connect(keys, name);
@@ -56,6 +61,9 @@ public final class RootShell implements AutoCloseable {
     static final int MAX_DATA = 256 * 1024;
     /** adbd port; a field so the desktop checks can point it at their own adbd. */
     static int port = 5555;
+    /** The setprop program and how long to wait for adbd, fields for the same reason. */
+    static String setprop = "setprop";
+    static int waitMs = 15000;
     private static final byte[] SHA1_INFO = {0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14};
 
     private Socket socket;
@@ -117,6 +125,59 @@ public final class RootShell implements AutoCloseable {
         m.data = new byte[len];
         readFully(m.data);
         return m;
+    }
+
+    /** False only when nothing listens there: a slow adbd (timeouts) counts as open. */
+    static boolean portOpen() {
+        for (int i = 0; i < 3; i++) {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress("127.0.0.1", port), 3000);
+                return true;
+            } catch (SocketTimeoutException e) {
+                // busy: once more
+            } catch (IOException e) {
+                return false;
+            } finally {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                    // closed
+                }
+            }
+        }
+        return true;
+    }
+
+    private static void setprop(String name, String value) {
+        try {
+            Process p = new ProcessBuilder(setprop, name, value).redirectErrorStream(true).start();
+            p.getOutputStream().close();
+            p.waitFor(5, TimeUnit.SECONDS);
+        } catch (Throwable ignored) {
+            // the port tells
+        }
+    }
+
+    /** ADB over the network is off on this head unit: turns it on and waits for it. */
+    static void enableTcpAdb() throws IOException {
+        for (int i = 0; i < 2; i++) {
+            setprop("persist.adb.tcp.port", "5555");
+            setprop("service.adb.tcp.port", "5555");
+            setprop("ctl.restart", "adbd");
+            long end = System.currentTimeMillis() + waitMs;
+            while (System.currentTimeMillis() < end) {
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException e) {
+                    throw new IOException("прервано");
+                }
+                if (portOpen()) {
+                    return;
+                }
+            }
+        }
+        throw new IOException("ADB магнитолы не включился");
     }
 
     private void connect(File keysDir, String name) throws Exception {

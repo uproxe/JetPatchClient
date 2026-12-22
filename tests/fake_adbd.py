@@ -79,8 +79,10 @@ def run_shell(cmd):
     if cmd.startswith('sh ') and os.path.isfile(cmd[3:].strip()):
         # scripts written through base64 carry the device paths inside: move them as well
         script = cmd[3:].strip()
-        body = open(script).read().replace('/data/local/tmp/winpatch', os.path.join(work, 'wp'))
-        open(script, 'w').write(body)
+        for f in (script, os.path.join(work, 'wp', 'update.job')):
+            if os.path.isfile(f):
+                body = open(f).read().replace('/data/local/tmp/winpatch', os.path.join(work, 'wp'))
+                open(f, 'w').write(body)
     if cmd.startswith('getprop persist.adayo.vinConfig'):
         return (vin + '\n').encode()
     env = dict(os.environ, PATH=os.path.join(work, 'bin') + ':' + os.environ.get('PATH', ''))

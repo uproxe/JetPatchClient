@@ -55,17 +55,36 @@ final class Online {
         schedule(ctx, 0);
     }
 
+    /** The button on the screen: also gives an update that failed three times another chance. */
+    static void retryNow(Context ctx) {
+        moreTries(prefs(ctx));
+        checkNow(ctx);
+    }
+
+    private static void moreTries(SharedPreferences p) {
+        if (OnlineUpdate.number(p, "inst_tries") >= 3) {
+            p.edit().putString("inst_tries", "0").putString("error", "").apply();
+        }
+    }
+
     static void checkNow(Context ctx) {
         prefs(ctx).edit().putString("error", "").apply();
         schedule(ctx, 0);
     }
 
     static void schedule(Context ctx, long delayMs) {
+        schedule(ctx, delayMs, true);
+    }
+
+    /** {@code network} = false: also without the internet (the patches of a new version go in from its own files). */
+    static void schedule(Context ctx, long delayMs, boolean network) {
         try {
             JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);
             JobInfo.Builder b = new JobInfo.Builder(JOB_SYNC, new ComponentName(ctx, OnlineJob.class))
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                     .setPersisted(true);
+            if (network) {
+                b.setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY);
+            }
             if (delayMs > 0) {
                 b.setMinimumLatency(delayMs);
             }
@@ -110,8 +129,13 @@ final class Online {
         }
         SharedPreferences p = prefs(ctx);
         if ("android.intent.action.MY_PACKAGE_REPLACED".equals(action)) {
-            p.edit().putString("progress", "").apply();
-            if (requested(ctx)) {
+            boolean byServer = !p.getString("inst_sha", "").isEmpty();
+            p.edit().putString("progress", "").putString("error", "").putString("hand", "").apply();
+            if (requested(ctx) && byServer) {
+                // the screen comes back at once and says that the patches are being put in
+                OnlineFw.replaced(ctx);
+                schedule(ctx, 4000, false);
+            } else if (requested(ctx)) {
                 schedule(ctx, 5000);
             }
             return;
@@ -124,6 +148,7 @@ final class Online {
             scheduleWatch(ctx, 4 * 60 * 1000L);
         }
         if (requested(ctx)) {
+            moreTries(p);
             schedule(ctx, 60 * 1000L);
         }
     }

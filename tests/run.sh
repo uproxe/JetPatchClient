@@ -23,7 +23,15 @@ mkdir -p "$W/adb/wp" "$W/adb/bin"
 cat > "$W/adb/bin/pm" <<PM
 #!/bin/sh
 for a in "\$@"; do f="\$a"; done
-cp "\$f" "$W/adb/wp/installed.apk" && echo Success
+echo "\$1" >> "$W/adb/pm.log"
+case "\$1" in
+    install-create) [ -f "$W/adb/no-sessions" ] && { echo "Error: java.lang.SecurityException"; exit 1; }
+        echo "Success: created install session [77]" ;;
+    install-write) [ "\$4" = 77 ] && [ "\$(wc -c < "\$f")" = "\$3" ] && cp "\$f" "$W/adb/staged.apk" && echo "Success: streamed \$3 bytes" ;;
+    install-commit) [ "\$2" = 77 ] && mv "$W/adb/staged.apk" "$W/adb/wp/installed.apk" && echo Success ;;
+    install-abandon) echo Success ;;
+    install) cp "\$f" "$W/adb/wp/installed.apk" && echo Success ;;
+esac
 PM
 cat > "$W/adb/bin/getprop" <<GP
 #!/bin/sh

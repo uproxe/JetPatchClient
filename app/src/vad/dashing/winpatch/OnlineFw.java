@@ -2,8 +2,10 @@ package vad.dashing.winpatch;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -19,10 +21,12 @@ import vad.dashing.winpatch.device.RootShell;
  * sent to it.
  */
 final class OnlineFw {
-    static final String VERSION = "2.0.0";
+    static final String VERSION = "2.0.5";
     /** How the installer is named in the admin panel (the full app reports its bare version). */
     static final String NAME = VERSION + " установщик";
-    static final int CODE = 200;
+    static final int CODE = 205;
+    /** What to do by hand when an update does not go in. */
+    static final String HAND_HINT = " Или нажмите «Установить вручную».";
     static final String LAUNCHER_BACKUP = "/data/local/tmp/winpatch/backup/Launcher.stock.apk";
     static final String SYSTEMUI_BACKUP = "/data/local/tmp/winpatch/backup/AtcSystemUI.stock.apk";
 
@@ -154,10 +158,10 @@ final class OnlineFw {
             {"device_system.txt", "uname -a; uptime; cat /proc/meminfo | head -5; df -h /data /system"},
             {"packages.txt", "pm list packages -f -U"},
             {"app.txt", "dumpsys package vad.dashing.winpatch | head -80; ls -la /data/local/tmp/winpatch"},
-            {"settings.txt", "settings list global | grep -i -E \"winpatch|adayo_skin\""},
+            {"settings.txt", "settings list global | grep -i -E \"winpatch|adayo_skin|adb_enabled\""},
             {"system_files.txt", "md5sum /system/app/Launcher/Launcher.apk /system/priv-app/AtcSystemUI/AtcSystemUI.apk "
                     + "/system/app/CarPlay/CarPlay.apk /system/app/CarPlayView/CarPlayView.apk /system/app/AndroidAuto/AndroidAuto.apk"},
-            {"install.txt", "cat " + W + "/update.log; echo; cat " + W + "/update.sh; echo; ls -la " + W + " " + W + "/backup; "
+            {"install.txt", "cat " + W + "/update.log; echo; echo earlier:; cat " + W + "/update.history; echo; cat " + W + "/update.job; echo; ls -la " + W + " " + W + "/backup; "
                     + "df -h /data /data/local/tmp; ps -A 2>/dev/null | grep -i -E \"pm|install|dex2oat\"; "
                     + "for c in setsid nohup md5sum sha256sum; do printf \"%s: \" $c; command -v $c || echo нет; done"},
             {"logcat.txt", "logcat -d -v threadtime -b main -b system -b crash -t 20000"},
@@ -172,7 +176,7 @@ final class OnlineFw {
                 p.edit().putString(what, "Собираю логи: " + (i + 1) + " из " + LOGS.length).apply();
                 String out;
                 try {
-                    out = shell.rootText(LOGS[i][1] + " 2>&1");
+                    out = shell != null ? shell.rootText(LOGS[i][1] + " 2>&1") : local(LOGS[i][1] + " 2>&1");
                 } catch (Throwable t) {
                     out = "ошибка: " + t;
                 }
@@ -182,7 +186,7 @@ final class OnlineFw {
             }
             StringBuilder state = new StringBuilder("JetPatch " + VERSION + " (установщик)\n");
             for (String k : new String[] {"requested", "id", "state", "text", "progress", "error", "fails", "last_ok",
-                    "inst_build", "inst_tries", "inst_at", "inst_said"}) {
+                    "inst_build", "inst_tries", "inst_at", "inst_said", "adb_said", "logs_root"}) {
                 state.append(k).append(" = ").append(p.getString(k, "")).append('\n');
             }
             zip.putNextEntry(new ZipEntry(name + "/00_summary.txt"));
@@ -193,6 +197,21 @@ final class OnlineFw {
         }
     }
 
+    /** Without root: what the app itself may run and read. */
+    static String local(String cmd) throws Exception {
+        Process pr = new ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start();
+        pr.getOutputStream().close();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        InputStream in = pr.getInputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) > 0 && out.size() < 8 << 20) {
+            out.write(buf, 0, n);
+        }
+        pr.destroy();
+        return out.toString("UTF-8");
+    }
+
     static String logName() {
         return "log_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.ROOT).format(new Date());
     }
@@ -201,7 +220,12 @@ final class OnlineFw {
         RootShell shell = null;
         File zipFile = null;
         try {
-            shell = OnlineSync.shell(ctx);
+            try {
+                shell = OnlineSync.shell(ctx);
+                p.edit().putString("logs_root", "есть").apply();
+            } catch (Throwable t) {
+                p.edit().putString("logs_root", "нет: " + OnlineFiles.msg(t)).apply();
+            }
             String name = logName();
             File dir = new File(ctx.getFilesDir(), "online");
             dir.mkdirs();
@@ -229,6 +253,12 @@ final class OnlineFw {
 
     static void afterUpdate(Context ctx, SharedPreferences p, Net net, String appSha) {
         // nothing to put in: the full build does that after it replaces this app
+    }
+
+    static void replaced(Context ctx) {
+    }
+
+    static void settled() {
     }
 
     static void watch(Context ctx) {
