@@ -1,0 +1,8 @@
+inputs/
+out/
+*.apk
+*.p12
+*.pk8
+*.pem
+*.jks
+*.class

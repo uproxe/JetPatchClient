@@ -1,0 +1,54 @@
+#!/bin/sh
+# Проверка установщика против настоящего сервера обновлений и подставного adbd: root через ADB с проверкой ключа,
+# заявка, файлы прошивки (каждый собирается обратно из частей и сверяется), передача полной сборки в pm, логи.
+#
+# JPS_BIN — программа сервера (go build в репозитории JetPatchServer), JP_APK — любой APK с пакетом
+# vad.dashing.winpatch (подойдёт сам собранный установщик): из него берётся манифест для «полной сборки».
+set -e
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ -z "${JPS_BIN:-}" ] || [ -z "${JP_APK:-}" ]; then
+    echo "нужны JPS_BIN и JP_APK" >&2
+    exit 2
+fi
+W=$(mktemp -d)
+PORT=$((20000 + $$ % 20000))
+APORT=$((PORT + 1))
+PASS=check-pass-1234
+"$JPS_BIN" init -config "$W/s.json" -host 127.0.0.1 -listen "127.0.0.1:$PORT" -data "$W/sd" >/dev/null
+printf '%s\n' "$PASS" | "$JPS_BIN" passwd -config "$W/s.json" >/dev/null 2>&1
+PIN=$("$JPS_BIN" pin -config "$W/s.json")
+"$JPS_BIN" run -config "$W/s.json" > "$W/server.log" 2>&1 &
+SPID=$!
+mkdir -p "$W/adb/wp" "$W/adb/bin"
+cat > "$W/adb/bin/pm" <<PM
+#!/bin/sh
+for a in "\$@"; do f="\$a"; done
+cp "\$f" "$W/adb/wp/installed.apk" && echo Success
+PM
+cat > "$W/adb/bin/getprop" <<GP
+#!/bin/sh
+printf '%s\n' "[persist.adayo.vinConfig]: [LVVDB21B0RD077777]" "[ro.build.version.incremental]: [1745043986]"
+GP
+chmod +x "$W/adb/bin/pm" "$W/adb/bin/getprop"
+python3 "$ROOT/tests/fake_adbd.py" "$APORT" "$W/adb" LVVDB21B0RD077777 "$W/adb.log" &
+APID=$!
+trap 'kill $SPID $APID 2>/dev/null; rm -rf "$W"' EXIT
+sleep 1
+P=vad/dashing/winpatch
+mkdir -p "$W/src/$P" "$W/stubs" "$W/stubcls" "$W/cls" "$W/run"
+cp -r "$ROOT/app/src/." "$W/src/"
+python3 "$ROOT/tools/online_cfg.py" "$W/src/$P/OnlineConfig.java" "https://127.0.0.1:$PORT" "$PIN"
+cp -r "$ROOT/app/stubs/." "$W/stubs/"
+cp -r "$ROOT/tests/fk/android/." "$W/stubs/android/"
+javac --release 8 -nowarn -Xlint:none -d "$W/cls" $(find "$W/stubs" "$W/src" -name '*.java') "$ROOT/tests/ST.java"
+(cd "$W/run" && java -Djps.url="https://127.0.0.1:$PORT" -Djps.pass="$PASS" -Djp.apk="$JP_APK" -Dadb.port="$APORT" \
+    -Dadb.work="$W/adb" -Dadb.log="$W/adb.log" -cp "$W/cls" vad.dashing.winpatch.ST) > "$W/out.txt" 2>&1 || true
+[ -n "${JP_VERBOSE:-}" ] && grep '^ok \|^FAIL' "$W/out.txt"
+if grep -q '^ALL OK' "$W/out.txt"; then
+    echo "$(grep '^ALL OK' "$W/out.txt")"
+else
+    echo "ОШИБКА"
+    grep -v '^ok \|^Picked up' "$W/out.txt" | head -40
+    tail -15 "$W/adb.log"
+    exit 1
+fi
