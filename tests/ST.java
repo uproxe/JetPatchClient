@@ -22,13 +22,17 @@ public class ST {
 
   /** Runs once, as soon as the download moves: the system ends the job, the user presses a button. */
   static volatile Runnable onDownload;
+  /** The same for a moving upload. */
+  static volatile Runnable onUpload;
+  static void uploadMoved() { Runnable r = onUpload; onUpload = null; if (r != null) r.run(); }
   static void downloadMoved() { Runnable r = onDownload; onDownload = null; if (r != null) r.run(); }
   static final class Prefs implements SharedPreferences {
     final Map<String, String> m = new HashMap<>();
     public synchronized String getString(String k, String d) { String v = m.get(k); return v == null ? d : v; }
     public Editor edit() { final Map<String, String> ch = new HashMap<>(); return new Editor() {
       public Editor putString(String k, String v) { ch.put(k, v); return this; }
-      public void apply() { synchronized (Prefs.this) { m.putAll(ch); } if (ch.getOrDefault("progress", "").startsWith("Скачиваю")) downloadMoved(); } }; }
+      public void apply() { synchronized (Prefs.this) { m.putAll(ch); } if (ch.getOrDefault("progress", "").startsWith("Скачиваю")) downloadMoved();
+        if (ch.getOrDefault("progress", "").startsWith("Отправляю")) uploadMoved(); } }; }
   }
   static final class JS extends JobScheduler { final List<JobInfo> jobs = new ArrayList<>();
     public int schedule(JobInfo j) { jobs.add(j); return 1; } public void cancel(int id) {} }
@@ -108,10 +112,10 @@ public class ST {
     File keys = new File(ctx.getFilesDir(), "adb");
 
     // root over the head unit's adbd
-    RootShell sh = RootShell.Companion.open(keys, "winpatch-online@test");
+    RootShell sh = RootShell.Companion.open(keys, "jetpatch-online@test");
     String out = sh.rootText("echo hello; id -u");
     ck(out.startsWith("hello\n"), "root command through ADB: " + out.replace('\n', ' '));
-    ck(new String(java.nio.file.Files.readAllBytes(adbLog.toPath()), "UTF-8").contains("auth public key allowed: winpatch-online@test"), "first connection: new key sent and allowed (key format checked by adbd)");
+    ck(new String(java.nio.file.Files.readAllBytes(adbLog.toPath()), "UTF-8").contains("auth public key allowed: jetpatch-online@test"), "first connection: new key sent and allowed (key format checked by adbd)");
     ck(new File(keys, "adb_key").isFile() && new File(keys, "adb_key.pub").isFile(), "key kept where the full app keeps it (files/adb)");
     byte[] blob = rnd(300_000, 9);
     sh.writeFile("/data/local/tmp/winpatch/blob.bin", blob);
@@ -119,7 +123,7 @@ public class ST {
     boolean refused = false; try { sh.rootText("echo 'x'"); } catch (IllegalArgumentException e) { refused = true; }
     ck(refused, "single quotes refused, as in the full app");
     sh.close();
-    RootShell sh2 = RootShell.Companion.open(keys, "winpatch-online@test");
+    RootShell sh2 = RootShell.Companion.open(keys, "jetpatch-online@test");
     sh2.rootText("true"); sh2.close();
     ck(new String(java.nio.file.Files.readAllBytes(adbLog.toPath()), "UTF-8").contains("auth signature ok"), "second connection: signature accepted, no new key");
 
@@ -129,7 +133,7 @@ public class ST {
     OnlineDevice.systemUiApk = write(new File(root, "sys/AtcSystemUI.apk"), systemui).getPath();
     OnlineDevice.settingsApk = write(new File(root, "sys/AdayoSettingsService.apk"), settings).getPath();
     write(new File(wp, "backup/Launcher.stock.apk"), lbak);
-    // CarPlay and Android Auto as they are now, the originals WinPatch kept, the CarPlay screen settings (only root reads them)
+    // CarPlay and Android Auto as they are now, the originals kept before they were patched, the CarPlay screen settings (only root reads them)
     byte[] cp = rnd(250_000, 11), cpv = rnd(206_000, 12), aa = rnd(5_300_000, 13), aaOrig = rnd(5_331_580, 14), cfg = "{\"widthPixels\":1920}".getBytes("UTF-8");
     OnlineFw.carPlayApk = write(new File(root, "sys/CarPlay.apk"), cp).getPath();
     OnlineFw.carPlayViewApk = write(new File(root, "sys/CarPlayView.apk"), cpv).getPath();
@@ -138,7 +142,11 @@ public class ST {
     write(new File(wp, "cfg/CarPlayManagerConfig.json"), cfg);
     OnlineFw.carPlayConfig = "/data/local/tmp/winpatch/cfg/CarPlayManagerConfig.json";
 
+    android.app.Service.app = ctx;
+    String look = screen(false);
+    ck(look.contains("Установщик JetPatch") && look.contains("○  Заявка\n") && look.contains("[Запросить установку]") && !look.contains("Заявка №") && !look.contains("[Отменить загрузку]"), "screen before the request: " + look.length());
     Online.request(ctx);
+    ck(screen(false).contains("●  Отправляем заявку\n") && screen(false).contains("Отправляю заявку…") && !screen(false).contains("Установщик JetPatch"), "screen right after the button");
     OnlineSync.run(ctx);
     String id = ctx.prefs.getString("id", "");
     ck("pending".equals(ctx.prefs.getString("state", "")), "request sent from the installer");
@@ -146,43 +154,100 @@ public class ST {
     String page = get("/admin/device/" + id);
     ck(page.contains("7777") && !page.contains("LVVDB21B0RD077777") && page.contains(OnlineFw.NAME),
         "admin sees only the last 4 characters of the VIN (read through adbd) and the installer version");
+    ck(Online.number(ctx.prefs).length() == 4 && page.contains("№ " + Online.number(ctx.prefs)) == newServer(), "the same number of the request on both screens: " + Online.number(ctx.prefs));
+    ck(steps(ctx).equals("+Заявка отправлена|>Ждём разрешения|-Файлы магнитолы, если сборки ещё нет|-Сборка JetPatch под вашу прошивку|-Установка и перезагрузка"), "steps on the screen: " + steps(ctx));
+    look = screen(false);
+    ck(look.contains("Заявка № " + Online.number(ctx.prefs) + " · VIN") && look.contains("✓  Заявка отправлена\n●  Ждём разрешения\n○  ") && look.contains("Можно закрыть программу") && look.contains("[Проверить сейчас]"), "screen of a waiting request");
+    int polls = ctx.js.jobs.size();
+    screen(true);
+    ck(ctx.js.jobs.size() == polls + 1 && ctx.js.jobs.get(polls).latency == 0, "the open screen asks for the answer at once, not in a minute");
+    ctx.prefs.edit().putString("fails", "2").apply(); screen(true);
+    ck(ctx.js.jobs.size() == polls + 1, "but not while the server does not answer: that has its own pauses");
+    ctx.prefs.edit().putString("fails", "0").apply();
+    // a rejected request can be sent again from the head unit
+    act(id, "reject");
+    OnlineSync.run(ctx);
+    ck("rejected".equals(ctx.prefs.getString("state", "")) && steps(ctx).contains("xЗаявка отклонена") && screen(false).contains("[Отправить заявку ещё раз]"), "rejected: " + steps(ctx));
+    Online.checkNow(ctx); OnlineSync.run(ctx);
+    ck("rejected".equals(ctx.prefs.getString("state", "")), "it stays so until the button is pressed");
+    Online.retryNow(ctx); OnlineSync.run(ctx);
+    ck("pending".equals(ctx.prefs.getString("state", "")) && id.equals(ctx.prefs.getString("id", "")), "«Отправить заявку ещё раз»: the same head unit asks again");
+
+    // files for the car colour and the dashcam: a patched one with its stock copy, a known one, a pattern, a copy of another, plain ones
+    byte[] cset = rnd(3_000_000, 31), csetStock = rnd(2_900_000, 32), theme = rnd(700_000, 33), q7 = rnd(1_600_000, 34), avm = rnd(500_000, 35), so = rnd(90_000, 36);
+    File vendor = new File(root, "vendor/avm");
+    CarFiles.files = new String[][] {
+        {write(new File(root, "sys/CarSetting.apk"), cset).getPath(), CarFiles.KEPT + "CarSetting.stock.apk"},
+        {new File(root, "sys/theme").getPath() + "*/theme*.apk", ""},
+        {write(new File(root, "sys/AdayoAVM.apk"), avm).getPath(), CarFiles.KEPT + "AdayoAVM.stock.apk"},
+        {write(new File(vendor, "Q7.bin"), q7).getPath(), CarFiles.KEPT + "Q7.stock.bin"},
+        {vendor.getPath() + "/*", ""},
+        {write(new File(root, "sys/lib/libatcavm_jni.so"), so).getPath(), ""},
+        {new File(root, "sys/lib").getPath() + "/libmissing.so", ""}};
+    write(new File(root, "sys/theme0201/theme0201.apk"), theme);
+    write(new File(vendor, "Q8.bin"), q7); // the same content
+    write(new File(vendor, "carInfo.xml"), "<car/>".getBytes("UTF-8"));
+    write(new File(wp, "backup/CarSetting.stock.apk"), csetStock);
+    CarFiles.launcher = new String[] {OnlineDevice.launcherApk, CarFiles.KEPT + "Launcher.stock.apk"};
+    CarFiles.known = new HashSet<>(Arrays.asList(md5(so)));
+    CarFiles.room = 1;
+
+    // the system stops the job in the middle of sending; the next round goes on with what is missing
     act(id, "approve");
+    onUpload = () -> OnlineJob.stop = true;
+    long cut = OnlineSync.run(ctx);
+    ck(cut == OnlineSync.GO_ON && ctx.prefs.getString("error", "").isEmpty() && "0".equals(ctx.prefs.getString("send_fails", "0")), "sending cut by the system: goes on in a few seconds, no error on the screen");
+    ck(steps(ctx).startsWith("+Заявка отправлена|+Установка разрешена|>Отправляем файлы магнитолы|-"), "steps: " + steps(ctx));
+    OnlineJob.stop = false;
+    int[] seen = {0};
+    onUpload = new Runnable() { public void run() { if (++seen[0] < 200) onUpload = this; else OnlineJob.stop = true; } };
+    OnlineSync.run(ctx);
+    onUpload = null; OnlineJob.stop = false;
+    String sentSoFar = ctx.prefs.getString("fw_sent", "");
+    ck(sentSoFar.contains("launcher__Launcher.apk.c00:"), "pieces the server has are remembered: " + sentSoFar.trim().split("\n").length);
     OnlineSync.run(ctx);
     ck("building".equals(ctx.prefs.getString("state", "")), "files sent: " + ctx.prefs.getString("error", ""));
-    HttpsURLConnection zc = conn("/admin/device/" + id + "/zip/fw", "GET");
-    Set<String> names = new TreeSet<>();
-    Map<String, byte[]> got = new TreeMap<>();
-    try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(body(zc)))) {
-        ZipEntry e;
-        while ((e = z.getNextEntry()) != null) { names.add(e.getName()); ByteArrayOutputStream b = new ByteArrayOutputStream(); byte[] buf = new byte[65536]; int n; while ((n = z.read(buf)) > 0) b.write(buf, 0, n); got.put(e.getName(), b.toByteArray()); }
-    }
-    ck(names.contains("launcher-backup__Launcher.apk.c00") && names.contains("launcher__Launcher.apk.c00") && names.contains("systemui__AtcSystemUI.apk.c01"),
-        "system files as they are and the kept stock copy: " + names);
+    ck(steps(ctx).equals("+Заявка отправлена|+Установка разрешена|+Файлы магнитолы отправлены|>Готовится сборка под вашу прошивку|-Установка и перезагрузка"), "steps: " + steps(ctx));
+    Map<String, byte[]> got = files("/admin/device/" + id + "/zip/fw");
+    ck(got.containsKey("launcher-backup") && got.containsKey("launcher") && got.containsKey("systemui"), "system files as they are and the kept stock copy: " + got.keySet());
     // every file glued back from its pieces is the file on the head unit
     Map<String, byte[]> want = new LinkedHashMap<>();
     want.put("launcher", launcher); want.put("systemui", systemui); want.put("settings", settings); want.put("launcher-backup", lbak);
     want.put("carplay", cp); want.put("carplayview", cpv); want.put("androidauto", aa); want.put("androidauto-orig", aaOrig); want.put("carplay-config", cfg);
-    String index = new String(got.getOrDefault("index.txt", new byte[0]), "UTF-8");
     Map<String, String> glued = new TreeMap<>();
+    for (Map.Entry<String, byte[]> g : got.entrySet()) glued.put(g.getKey(), md5(g.getValue()));
+    String index = new String(got.getOrDefault("index.txt", new byte[0]), "UTF-8");
     for (String line : index.split("\n")) {
         if (line.startsWith("#") || line.trim().isEmpty()) continue;
         String[] f = line.split("\t");
-        ByteArrayOutputStream b = new ByteArrayOutputStream();
-        for (int c = 0; got.containsKey(String.format("%s__%s.c%02d", f[0], f[1], c)); c++) b.write(got.get(String.format("%s__%s.c%02d", f[0], f[1], c)));
-        byte[] all = b.toByteArray();
-        glued.put(f[0], all.length == Long.parseLong(f[2]) && md5(all).equals(f[3]) ? md5(all) : "BAD");
+        if (!got.containsKey(f[0]) || got.get(f[0]).length != Long.parseLong(f[2]) || !f[3].equals(glued.get(f[0]))) glued.put(f[0], "BAD");
     }
+    ck(index.contains("\nlauncher\t") && !glued.containsValue("BAD"), "index.txt names every file with its size and md5");
     boolean same = true;
     for (Map.Entry<String, byte[]> w : want.entrySet()) same &= md5(w.getValue()).equals(glued.get(w.getKey()));
-    ck(same, "glued back byte for byte: launcher, SystemUI, settings, kept copies, CarPlay, its window, Android Auto, WinPatch original, CarPlay settings: " + glued.keySet());
+    ck(same, "glued back byte for byte: launcher, SystemUI, settings, kept copies, CarPlay, its window, Android Auto, its original, CarPlay settings: " + glued.keySet());
     ck(!glued.containsKey("systemui-backup") && !glued.containsKey("carplay-orig"), "copies the head unit does not have are skipped");
-    byte[] infoTxt = new byte[0];
-    for (Map.Entry<String, byte[]> g : got.entrySet()) if (g.getKey().startsWith("info__info.txt.c")) infoTxt = g.getValue();
-    String info = new String(infoTxt, "UTF-8");
+    String info = new String(got.getOrDefault("info", new byte[0]), "UTF-8");
     ck(info.contains("*************7777") && !info.contains("LVVDB21B0RD077777"), "VIN hidden in the description of the head unit");
     ck(info.contains(md5(aa)) && info.contains(md5(aaOrig)) && info.contains(md5(cp)) && info.contains(md5(lbak)),
         "description of the head unit: properties and md5 of every file the build depends on");
-    ck(new File(ctx.getExternalFilesDir(null), "online").list().length == 0, "copies removed after sending");
+    // the car files came along (server up to 1.0.2) or as a set of their own
+    if (newServer()) ck(!got.containsKey("car") && get("/admin/device/" + id).contains("Получены файлы для цвета авто"), "a server that asks for them gets the car files separately");
+    checkCar(newServer() ? files("/admin/device/" + id + "/zip/car").get("car") : got.get("car"), false, csetStock, theme, avm, q7, so, cset, lbak);
+    ck(leftovers(ctx) == 0, "copies removed after sending");
+    // half a copy (no space left) never passes for the file: the content of this one changes with every look
+    OnlineFiles.skipped.clear();
+    RootShell rs = OnlineSync.shell(ctx);
+    ck(OnlineFw.rootCopy(rs, new File(ctx.getExternalFilesDir(null), "online"), "x", "/proc/sys/kernel/random/uuid", "uuid") == null && OnlineFiles.skipped.size() == 1,
+        "a copy that differs from the file is not sent, index.txt says so: " + OnlineFiles.skipped);
+    ck(OnlineFw.rootCopy(rs, new File(ctx.getExternalFilesDir(null), "online"), "x", "/data/local/tmp/winpatch/none", "none") == null && OnlineFiles.skipped.size() == 1, "a file that is not there is no problem");
+    rs.close();
+    // pieces: small ones while the server allows many files, larger ones for a server that takes 20
+    List<OnlineFiles.Source> big = new ArrayList<>();
+    for (int i = 0; i < 12; i++) big.add(new OnlineFiles.Source("s" + i, new File("s" + i) { public long length() { return 23L << 20; } }, ""));
+    ck(OnlineFiles.pieceSize(big, 200) == 4L << 20 && OnlineFiles.cut(big, 200).size() == 72, "4 MB pieces for a server that takes 200 files");
+    ck(OnlineFiles.cut(big, 20).size() <= 19 && OnlineFiles.pieceSize(big, 20) == 24L << 20, "276 MB in 12 files fit into 20 files with index.txt: pieces of " + (OnlineFiles.pieceSize(big, 20) >> 20) + " MB");
+    ck(Online.left(1 << 19, 60000, 1 << 30).isEmpty() && Online.left(10 << 20, 10000, 5 << 20).endsWith("меньше минуты") && Online.left(10 << 20, 10000, 240L << 20).endsWith("около 4 мин"), "time left: " + Online.left(10 << 20, 10000, 240L << 20));
 
     // the admin sends the full build; the installer hands it to pm
     byte[] manifest = Files_manifest(System.getProperty("jp.apk"));
@@ -200,7 +265,7 @@ public class ST {
     ck(next > 0 && next <= 5, "the download goes on in a few seconds, not minutes: " + next + " s");
     ck(ctx.prefs.getString("error", "").isEmpty() && ctx.prefs.getString("progress", "").startsWith("Скачиваю"),
         "the screen keeps the download, no error: " + ctx.prefs.getString("progress", "") + " " + ctx.prefs.getString("error", ""));
-    ck(Online.loading(ctx) && !Online.cancelled(ctx), "it can be cancelled in the pause, too");
+    ck(Online.loading(ctx) && !Online.cancelled(ctx) && screen(false).contains("[Отменить загрузку]") && screen(false).contains("●  Скачиваем и ставим JetPatch"), "it can be cancelled in the pause, too");
     OnlineJob.stop = false;
     OnlineJob.begin();
     int before = ctx.js.jobs.size();
@@ -236,6 +301,7 @@ public class ST {
     ck(!installed.exists() && partSize(ctx) >= cutAt && partSize(ctx) < apk.length, "cancelled: the download stops, what is here is kept: " + partSize(ctx));
     ck(next >= 30 && !Online.loading(ctx) && Online.cancelled(ctx) && ctx.prefs.getString("error", "").isEmpty()
         && Online.buttonText(ctx).contains("Загрузка отменена"), "the screen says so, no error: " + Online.buttonText(ctx));
+    ck(screen(false).contains("●  Загрузка отменена") && screen(false).contains("[Продолжить загрузку]") && !screen(false).contains("[Отменить загрузку]"), "and what to press to go on");
     ck(get("/admin/device/" + id).contains("отменена на ГУ"), "the admin sees that it was cancelled on the head unit");
     long cancelledAt = partSize(ctx);
     OnlineSync.run(ctx);
@@ -308,6 +374,29 @@ public class ST {
     File[] left = new File(ctx.getFilesDir(), "online").listFiles((d, n) -> n.startsWith("build-"));
     ck(get("/admin/device/" + id).contains("Установлена сборка") && (left == null || left.length == 0), "installed: the kept download is removed");
 
+    // a head unit that has its build is asked for the car files from the admin panel: now with the launcher
+    if (newServer()) {
+        ctx.prefs.edit().putString("car_done", "").apply();
+        act(id, "car");
+        long wait = OnlineSync.run(ctx);
+        ck("1".equals(ctx.prefs.getString("car_done", "")) && wait == 30 && "installed".equals(ctx.prefs.getString("state", "")), "car files sent by a head unit with a build: " + ctx.prefs.getString("error", ""));
+        checkCar(files("/admin/device/" + id + "/zip/car").get("car"), true, csetStock, theme, avm, q7, so, cset, lbak);
+        ck(leftovers(ctx) == 0, "copies removed after sending");
+        // it cannot be read: said on the screen, tried again later
+        String[][] all = CarFiles.files; CarFiles.files = new String[][] {{"/none", ""}}; CarFiles.launcher = new String[] {"/none", "/none"};
+        act(id, "car");
+        ck(OnlineSync.run(ctx) == 60 && ctx.prefs.getString("error", "").contains("не отправлены") && "1".equals(ctx.prefs.getString("send_fails", "")), "a failure is on the screen: " + ctx.prefs.getString("error", ""));
+        act(id, "nocar"); CarFiles.files = all;
+        OnlineSync.run(ctx);
+        ck(ctx.prefs.getString("error", "").isEmpty(), "and gone after the next round");
+    }
+
+    act(id, "logs");
+    OnlineJob.stop = false;
+    onUpload = () -> OnlineJob.stop = true;
+    OnlineSync.run(ctx);
+    ck(ctx.prefs.getString("error", "").isEmpty(), "logs cut by the system: no error on the screen " + ctx.prefs.getString("error", ""));
+    onUpload = null; OnlineJob.stop = false;
     act(id, "logs");
     OnlineSync.run(ctx);
     ck(get("/admin/device/" + id).contains("Получены логи"), "installer sends its logs on request");
@@ -330,6 +419,64 @@ public class ST {
 
     System.out.println(f == 0 ? "ALL OK (" + n + ")" : "FAILED " + f + " of " + n);
   }
+
+  static boolean newServer() { return !"1.0.2".equals(System.getProperty("jps.version")); }
+
+  /** What the installer's screen shows, buttons in brackets; {@code ask}: also the question to the server the open screen puts. */
+  static String screen(boolean ask) throws Exception {
+    MainActivity m = new MainActivity();
+    java.lang.reflect.Method create = MainActivity.class.getDeclaredMethod("onCreate", android.os.Bundle.class); create.setAccessible(true);
+    JS js = ((Ctx) android.app.Service.app).js; List<JobInfo> jobs = new ArrayList<>(js.jobs); String error = ((Ctx) android.app.Service.app).prefs.getString("error", "");
+    create.invoke(m, (Object) null);
+    js.jobs.clear(); js.jobs.addAll(jobs); ((Ctx) android.app.Service.app).prefs.edit().putString("error", error).apply(); // opening the screen asks, too: not counted here
+    if (ask) { java.lang.reflect.Field f = MainActivity.class.getDeclaredField("asked"); f.setAccessible(true); f.setLong(m, -MainActivity_ASK); java.lang.reflect.Method q = MainActivity.class.getDeclaredMethod("ask"); q.setAccessible(true); q.invoke(m); }
+    StringBuilder b = new StringBuilder(); show(m.content, b); return b.toString();
+  }
+  static final long MainActivity_ASK = 20000;
+  static void show(android.view.View v, StringBuilder b) {
+    if (v.visibility != android.view.View.VISIBLE) return;
+    if (v instanceof android.widget.Button) b.append('[').append(((android.widget.TextView) v).getText()).append("]\n");
+    else if (v instanceof android.widget.TextView) b.append(((android.widget.TextView) v).getText()).append('\n');
+    if (v instanceof android.view.ViewGroup) for (android.view.View c : ((android.view.ViewGroup) v).children) show(c, b);
+  }
+
+  static int leftovers(Ctx ctx) { File[] l = new File(ctx.getExternalFilesDir(null), "online").listFiles(); int k = 0; for (File x : l == null ? new File[0] : l) k += x.isDirectory() ? x.list().length : 1; return k; }
+
+  /** The steps on the screen: + done, > now, - later, x stopped. */
+  static String steps(Ctx ctx) { StringBuilder b = new StringBuilder(); for (Steps s : Steps.of(ctx.prefs)) b.append(b.length() > 0 ? "|" : "").append("+>-x".charAt(s.state)).append(s.text); return b.toString(); }
+
+  static Map<String, byte[]> unzip(byte[] zip) throws Exception {
+    Map<String, byte[]> m = new TreeMap<>();
+    try (ZipInputStream z = new ZipInputStream(new ByteArrayInputStream(zip))) { ZipEntry e;
+      while ((e = z.getNextEntry()) != null) { ByteArrayOutputStream b = new ByteArrayOutputStream(); byte[] buf = new byte[65536]; int k; while ((k = z.read(buf)) > 0) b.write(buf, 0, k); m.put(e.getName(), b.toByteArray()); } }
+    return m;
+  }
+
+  /** The archive of the admin panel, label -> file: a server since 1.0.3 glues the pieces itself. */
+  static Map<String, byte[]> files(String path) throws Exception {
+    Map<String, ByteArrayOutputStream> m = new TreeMap<>();
+    for (Map.Entry<String, byte[]> e : unzip(body(conn(path, "GET"))).entrySet()) {
+        String name = e.getKey().replaceFirst("(__|/).*", "");
+        if (!m.containsKey(name)) m.put(name, new ByteArrayOutputStream());
+        m.get(name).write(e.getValue());
+    }
+    Map<String, byte[]> out = new TreeMap<>();
+    for (Map.Entry<String, ByteArrayOutputStream> e : m.entrySet()) out.put(e.getKey(), e.getValue().toByteArray());
+    return out;
+  }
+
+  static void checkCar(byte[] zip, boolean withLauncher, byte[] csetStock, byte[] theme, byte[] avm, byte[] q7, byte[] so, byte[] cset, byte[] lbak) throws Exception {
+    Map<String, byte[]> m = zip == null ? new TreeMap<String, byte[]>() : unzip(zip);
+    Map<String, String> sums = new TreeMap<>(); for (Map.Entry<String, byte[]> e : m.entrySet()) sums.put(md5(e.getValue()), e.getKey());
+    String list = new String(m.getOrDefault("files.txt", new byte[0]), "UTF-8"), state = new String(m.getOrDefault("state.txt", new byte[0]), "UTF-8");
+    ck("stock/CarSetting.stock.apk".equals(sums.get(md5(csetStock))) && !sums.containsKey(md5(cset)) && list.contains("изменён, вместо него штатная копия"), "car files: the stock copy (read as root) instead of the patched car settings");
+    ck(sums.getOrDefault(md5(theme), "").endsWith("theme0201/theme0201.apk") && sums.getOrDefault(md5(avm), "").endsWith("AdayoAVM.apk") && sums.getOrDefault(md5(q7), "").endsWith("Q7.bin") && sums.containsValue(name(m, "carInfo.xml")), "theme, 360 cameras and their model: " + m.keySet());
+    ck(!sums.containsKey(md5(so)) && list.contains(md5(so)) && list.contains("уже известен"), "a file we have is only listed");
+    ck(list.contains("то же, что") && name(m, "Q8.bin").isEmpty(), "the same content is sent once");
+    ck(sums.containsKey(md5(lbak)) == withLauncher, withLauncher ? "with the stock launcher" : "the launcher is among the firmware files, not here");
+    ck(state.contains("incremental") && !state.contains("LVVDB21B0RD077777") && !list.contains("libmissing"), "state of the camera services, VIN hidden, nothing about files that are not there");
+  }
+  static String name(Map<String, byte[]> m, String end) { for (String k : m.keySet()) if (k.endsWith(end)) return k; return ""; }
 
   /** Bytes of the build downloaded so far; -1: none, or more than one file. */
   static long partSize(Ctx ctx) {

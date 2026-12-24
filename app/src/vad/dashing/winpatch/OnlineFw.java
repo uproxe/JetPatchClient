@@ -17,13 +17,17 @@ import vad.dashing.winpatch.device.RootShell;
 
 /**
  * The installer's side of the online part: it knows no patches. It sends the system files as they are (and the
- * stock copies an earlier JetPatch or WinPatch kept, if any), a short set of logs, and is replaced by the build
- * sent to it.
+ * stock copies an earlier JetPatch kept, if any), the files for the car colour and the dashcam ({@link CarFiles}),
+ * a short set of logs, and is replaced by the build sent to it.
  */
 final class OnlineFw {
-    static final String VERSION = "2.0.8";
+    static final String VERSION = "2.1.7";
     /** How the installer is named in the admin panel (the full app reports its bare version). */
     static final String NAME = VERSION + " установщик";
+    /**
+     * Not raised with the version: a build put in through the system's own installer («Установить вручную») must have
+     * at least this code, and the builds in use start at 209. The same code installs over the installers before it.
+     */
     static final int CODE = 208;
     /** What to do by hand when an update does not go in. */
     static final String HAND_HINT = " Или нажмите «Установить вручную».";
@@ -31,6 +35,11 @@ final class OnlineFw {
     static final String SYSTEMUI_BACKUP = "/data/local/tmp/winpatch/backup/AtcSystemUI.stock.apk";
 
     private OnlineFw() {
+    }
+
+    /** The installer takes every build it is given: whatever version it has, it holds no patches. */
+    static boolean older(String version) {
+        return false;
     }
 
     static String launcherStock(String current) {
@@ -66,8 +75,8 @@ final class OnlineFw {
 
     /**
      * Everything else a build for a new firmware is made and checked against, sent next to the launcher and
-     * SystemUI: stock copies an earlier JetPatch kept, the originals WinPatch kept before patching CarPlay and
-     * Android Auto, those files as they are now, the CarPlay screen settings and a short description of the head
+     * SystemUI: stock copies an earlier JetPatch kept, the originals of CarPlay and
+     * Android Auto from before they were patched, those files as they are now, the CarPlay screen settings and a short description of the head
      * unit (properties and md5 of all of these).
      */
     static List<OnlineFiles.Source> extraSources(RootShell shell, File dir) {
@@ -122,11 +131,15 @@ final class OnlineFw {
             File copy = new File(sub, name);
             String rp = OnlineFiles.rootPath(copy);
             shell.rootText("cat " + path + " > " + rp + " && chmod 666 " + rp);
-            if (copy.isFile() && copy.length() > 0) {
-                return new OnlineFiles.Source(label, copy, OnlineDevice.digest("MD5", copy));
+            String want = String.valueOf(shell.rootText("md5sum " + path + " 2>/dev/null")).trim();
+            String md5 = copy.isFile() ? OnlineDevice.digest("MD5", copy) : "";
+            if (copy.length() > 0 && want.startsWith(md5 + " ")) {
+                return new OnlineFiles.Source(label, copy, md5);
             }
-        } catch (Throwable ignored) {
-            // without that copy
+            copy.delete(); // half a file (no space left) would look like a whole one on the server
+            OnlineFiles.skipped.add(path + " (" + want + ")");
+        } catch (Throwable t) {
+            OnlineFiles.skipped.add(path + ": " + OnlineFiles.msg(t));
         }
         return null;
     }
@@ -158,7 +171,7 @@ final class OnlineFw {
             {"device_system.txt", "uname -a; uptime; cat /proc/meminfo | head -5; df -h /data /system"},
             {"packages.txt", "pm list packages -f -U"},
             {"app.txt", "dumpsys package vad.dashing.winpatch | head -80; ls -la /data/local/tmp/winpatch"},
-            {"settings.txt", "settings list global | grep -i -E \"winpatch|adayo_skin|adb_enabled\""},
+            {"settings.txt", "settings list global | grep -i -E \"^tbox_|adayo_skin|adb_enabled\""},
             {"system_files.txt", "md5sum /system/app/Launcher/Launcher.apk /system/priv-app/AtcSystemUI/AtcSystemUI.apk "
                     + "/system/app/CarPlay/CarPlay.apk /system/app/CarPlayView/CarPlayView.apk /system/app/AndroidAuto/AndroidAuto.apk"},
             {"install.txt", "cat " + W + "/update.log; echo; echo earlier:; cat " + W + "/update.history; echo; cat " + W + "/update.job; echo; ls -la " + W + " " + W + "/backup; "
@@ -188,7 +201,8 @@ final class OnlineFw {
             }
             StringBuilder state = new StringBuilder("JetPatch " + VERSION + " (установщик)\n");
             for (String k : new String[] {"requested", "id", "state", "text", "error", "fails", "last_ok",
-                    "download", "loading", "cancelled", "inst_build", "inst_tries", "inst_at", "inst_said", "adb_said", "logs_root", "hand"}) {
+                    "download", "loading", "cancelled", "inst_build", "inst_tries", "inst_at", "inst_said", "adb_said", "logs_root", "hand",
+                    "send_fails", "fw_done", "car_done", "car_zip"}) {
                 state.append(k).append(" = ").append(p.getString(k, "")).append('\n');
             }
             state.append("progress = ").append(before).append("\n\nжурнал:\n").append(p.getString("diary", ""));
@@ -245,7 +259,10 @@ final class OnlineFw {
             OnlineSync.sendLogZip(net, zipFile);
             p.edit().putString("progress", "").apply();
         } catch (Throwable t) {
-            p.edit().putString("progress", "").putString("error", "Логи не отправлены: " + OnlineFiles.msg(t)).apply();
+            Online.note(p, "Логи не отправлены: " + t);
+            if (!OnlineJob.stop) { // stopped by the system: the next round sends them, nothing is wrong
+                p.edit().putString("progress", "").putString("error", "Логи не отправлены: " + OnlineFiles.msg(t)).apply();
+            }
         } finally {
             OnlineSync.close(shell);
             if (zipFile != null) {

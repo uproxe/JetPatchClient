@@ -87,7 +87,8 @@ def run_shell(cmd):
         return (vin + '\n').encode()
     env = dict(os.environ, PATH=os.path.join(work, 'bin') + ':' + os.environ.get('PATH', ''))
     p = subprocess.run(['/bin/sh', '-c', cmd], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-    return p.stdout
+    # paths in the answer are those of the head unit again
+    return p.stdout.replace(os.path.join(work, 'wp').encode(), b'/data/local/tmp/winpatch')
 
 
 def serve(c):

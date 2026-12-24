@@ -224,6 +224,17 @@ final class OnlineUpdate {
         if (sha.equals(appSha)) {
             return 30; // already this build; the server learns it on the next round
         }
+        if (OnlineFw.older(version)) {
+            p.edit().putString("progress", "").putString("loading", "").apply(); // left over from a download that was cut
+            if (!id.equals(p.getString("old_said", ""))) {
+                p.edit().putString("old_said", id).apply();
+                cleanup(ctx);
+                Online.note(p, "Сборка " + version + " старее установленной " + OnlineFw.VERSION + ": не ставлю");
+                OnlineSync.report(net, "info", "Сборка " + version + " старее установленной " + OnlineFw.VERSION
+                        + ", поэтому не ставится. Снимите её или загрузите новую");
+            }
+            return 0;
+        }
         if (Online.cancelled(p, id)) {
             return 0; // cancelled on the head unit: waits for the user or for another build
         }
@@ -310,7 +321,7 @@ final class OnlineUpdate {
                     if (mb != shown) {
                         shown = mb;
                         p.edit().putString("progress", "Скачиваю сборку " + version + ": " + Online.mb(done) + " из "
-                                + Online.mb(total) + " МБ")
+                                + Online.mb(total) + " МБ" + Online.left(done - from, System.currentTimeMillis() - began, total - done))
                                 .putString("download", version + ": " + done + " из " + total + " байт, за этот заход "
                                         + (done - from) + " байт за " + (System.currentTimeMillis() - began) / 1000 + " с")
                                 .apply();

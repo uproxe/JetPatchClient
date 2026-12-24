@@ -25,7 +25,7 @@ public class Sign {
         .setV3SigningEnabled(true)
         .setAlignmentPreserved(false)
         .setLibraryPageAlignmentBytes(4096)
-        .setCreatedBy("winpatch-cpfix")
+        .setCreatedBy("jetpatch")
         .build();
     signer.sign();
     System.out.println("signed " + a[1]);

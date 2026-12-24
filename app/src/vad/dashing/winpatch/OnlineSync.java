@@ -22,7 +22,7 @@ final class OnlineSync {
     }
 
     static RootShell shell(Context ctx) throws Exception {
-        return RootShell.Companion.open(new File(ctx.getFilesDir(), "adb"), "winpatch-online@" + Build.MODEL);
+        return RootShell.Companion.open(new File(ctx.getFilesDir(), "adb"), "jetpatch-online@" + Build.MODEL);
     }
 
     static void close(RootShell shell) {
@@ -100,6 +100,7 @@ final class OnlineSync {
         m.put("app", OnlineFw.NAME);
         m.put("app_code", OnlineFw.CODE);
         m.put("app_sha256", appSha);
+        m.put("can", java.util.Collections.singletonList("car")); // what the server may ask for, see CarFiles
         return net.call("POST", register ? "/api/v1/register" : "/api/v1/poll", m);
     }
 
@@ -154,13 +155,33 @@ final class OnlineSync {
         if (Json.bool(st, "upload_logs") && !OnlineJob.stop) {
             OnlineFw.sendLogs(ctx, p, net);
         }
-        if ("need_files".equals(state) && Json.bool(st, "upload_fw") && !OnlineJob.stop) {
-            if (OnlineFiles.send(ctx, p, net)) {
-                return 30;
-            }
-            return OnlineJob.stop ? GO_ON : Math.min(poll, 300);
+        boolean build = "update".equals(state);
+        if (!build && !Json.bool(st, "upload_fw") && !Json.bool(st, "upload_car") && !OnlineJob.stop) {
+            p.edit().putString("progress", "").apply(); // left over when the app was ended while it sent something
         }
-        if ("update".equals(state) && !OnlineJob.stop) {
+        if (Json.bool(st, "upload_fw") && !OnlineJob.stop) {
+            boolean sent = OnlineFiles.send(ctx, p, net, st);
+            if (OnlineJob.stop) {
+                return GO_ON;
+            }
+            if (!sent && (!build || OnlineFiles.failed(p) < 3)) {
+                return sendAgain(p);
+            }
+        }
+        if (Json.bool(st, "upload_car") && !OnlineJob.stop) {
+            // before a build goes in: the app it brings may not know how to send them; three failures do not hold it up
+            boolean sent = OnlineFiles.sendCar(ctx, p, net, st);
+            if (OnlineJob.stop) {
+                return GO_ON;
+            }
+            if (!sent && (!build || OnlineFiles.failed(p) < 3)) {
+                return sendAgain(p);
+            }
+        }
+        if (!build && (Json.bool(st, "upload_fw") || Json.bool(st, "upload_car")) && !OnlineJob.stop) {
+            return 30;
+        }
+        if (build && !OnlineJob.stop) {
             Map<String, Object> b = Json.obj(st, "build");
             if (b != null) {
                 long next = OnlineUpdate.install(ctx, p, net, b, appSha);
@@ -204,6 +225,12 @@ final class OnlineSync {
         } finally {
             close(shell);
         }
+    }
+
+    /** Files that did not go out: tried again after a growing pause, because collecting them is work for the head unit. */
+    static long sendAgain(SharedPreferences p) {
+        long[] steps = {60, 120, 300, 900, 1800};
+        return steps[Math.max(0, Math.min(OnlineFiles.failed(p), steps.length) - 1)];
     }
 
     /** Network or server trouble: a quiet retry with a growing pause (2, 5, 15, 30, 60 min). */

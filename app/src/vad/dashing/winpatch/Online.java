@@ -57,9 +57,17 @@ final class Online {
         schedule(ctx, 0);
     }
 
-    /** The button on the screen: also gives an update that failed three times another chance. */
+    /**
+     * The button on the screen: also gives an update that failed three times another chance and sends a rejected
+     * request again.
+     */
     static void retryNow(Context ctx) {
-        moreTries(prefs(ctx));
+        SharedPreferences p = prefs(ctx);
+        moreTries(p);
+        if ("rejected".equals(p.getString("state", ""))) {
+            // without the id the next round registers again: the server knows the head unit by its token
+            p.edit().putString("id", "").putString("state", "").putString("text", "Отправляю заявку ещё раз…").apply();
+        }
         resume(prefs(ctx));
         checkNow(ctx);
     }
@@ -72,7 +80,18 @@ final class Online {
     /** The download of the build the server offers was cancelled here. */
     static boolean cancelled(Context ctx) {
         SharedPreferences p = prefs(ctx);
-        return !p.getString("cancelled", "").isEmpty() && "update".equals(p.getString("state", ""));
+        return !p.getString("cancelled", "").isEmpty() && "update".equals(p.getString("state", "")) && oldOffer(p).isEmpty();
+    }
+
+    /** The version the server offers when it is older than this app (it is not put in then), else empty. */
+    static String oldOffer(SharedPreferences p) {
+        String ready = "Готова сборка ";
+        String text = p.getString("text", "");
+        if (!"update".equals(p.getString("state", "")) || !text.startsWith(ready)) {
+            return "";
+        }
+        String version = text.substring(ready.length()).trim();
+        return OnlineFw.older(version) ? version : "";
     }
 
     static boolean cancelled(SharedPreferences p, String build) {
@@ -240,6 +259,21 @@ final class Online {
         }
     }
 
+    /** « · осталось около 4 мин» from what has moved so far; empty while it is too early to tell. */
+    static String left(long moved, long ms, long rest) {
+        if (ms < 5000 || moved < 1 << 20 || rest <= 0) {
+            return "";
+        }
+        long sec = (long) ((double) rest * ms / moved / 1000);
+        return sec < 60 ? " · осталось меньше минуты" : " · осталось около " + (sec + 30) / 60 + " мин";
+    }
+
+    /** The short number of the request, the same as in the admin panel; "" before the server has given one. */
+    static String number(SharedPreferences p) {
+        String id = p.getString("id", "");
+        return id.length() < 4 ? "" : id.substring(0, 4).toUpperCase(Locale.ROOT);
+    }
+
     static String mb(long bytes) {
         return String.format(Locale.ROOT, "%d", (bytes + (1 << 19)) >> 20);
     }
@@ -259,6 +293,8 @@ final class Online {
             line = progress;
         } else if ("1".equals(p.getString("reboot_wait", "")) && "installed".equals(state)) {
             line = "Обновление стоит, заработает после перезапуска ГУ";
+        } else if (!oldOffer(p).isEmpty()) {
+            line = "на сервере старая сборка " + oldOffer(p) + ", у вас новее. Не ставлю";
         } else if (cancelled(ctx)) {
             line = "Загрузка отменена. Скачанная часть сохранена, можно продолжить позже";
         } else if (!text.isEmpty()) {

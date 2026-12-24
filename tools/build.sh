@@ -6,7 +6,7 @@
 #   apktool.jar, jadx-1.5.1-all.jar
 #   jetpatch.p12  — ключ подписи JetPatch: установщик и полная программа подписаны одним ключом, иначе полная
 #                   сборка не встанет поверх установщика
-# JP_PASS — пароль ключа, JP_ALIAS — alias (по умолчанию winpatch).
+# JP_PASS — пароль ключа, JP_ALIAS — alias (по умолчанию первый в файле ключа).
 # JPS_URL и JPS_PIN — адрес сервера обновлений (https://адрес:порт) и пин его сертификата
 # (команда `jetpatchserv pin` на сервере).
 # Результат: out/JetPatchClient-<версия>.apk
@@ -17,8 +17,10 @@ OUT=${OUT:-$ROOT/out}
 APKTOOL=${APKTOOL:-$IN/apktool.jar}
 JADX_JAR=${JADX_JAR:-$IN/jadx-1.5.1-all.jar}
 JP_KEY=${JP_KEY:-$IN/jetpatch.p12}
-JP_ALIAS=${JP_ALIAS:-winpatch}
 : "${JP_PASS:?укажите пароль ключа JetPatch в JP_PASS}"
+export JP_PASS
+JP_ALIAS=${JP_ALIAS:-$(LC_ALL=C keytool -list -keystore "$JP_KEY" -storepass:env JP_PASS 2>/dev/null | sed -n 's/^\([^,]*\),.*PrivateKeyEntry.*/\1/p' | head -n 1)}
+: "${JP_ALIAS:?не найден ключ в $JP_KEY}"
 : "${JPS_URL:?укажите адрес сервера в JPS_URL}"
 : "${JPS_PIN:?укажите пин сертификата сервера в JPS_PIN}"
 CP="$APKTOOL:$JADX_JAR"

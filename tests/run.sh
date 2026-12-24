@@ -1,6 +1,7 @@
 #!/bin/sh
 # Проверка установщика против настоящего сервера обновлений и подставного adbd: root через ADB с проверкой ключа,
-# заявка, файлы прошивки (каждый собирается обратно из частей и сверяется), передача полной сборки в pm, логи.
+# заявка, файлы прошивки, файлы для цвета авто и регистратора (каждый собирается обратно из частей и сверяется), обрыв
+# отправки, передача полной сборки в pm, логи. Проходит и с сервером 1.0.2, и с новым.
 #
 # JPS_BIN — программа сервера (go build в репозитории JetPatchServer), JP_APK — любой APK с пакетом
 # vad.dashing.winpatch (подойдёт сам собранный установщик): из него берётся манифест для «полной сборки».
@@ -49,7 +50,7 @@ python3 "$ROOT/tools/online_cfg.py" "$W/src/$P/OnlineConfig.java" "https://127.0
 cp -r "$ROOT/app/stubs/." "$W/stubs/"
 cp -r "$ROOT/tests/fk/android/." "$W/stubs/android/"
 javac --release 8 -nowarn -Xlint:none -d "$W/cls" $(find "$W/stubs" "$W/src" -name '*.java') "$ROOT/tests/ST.java"
-(cd "$W/run" && java -Djps.url="https://127.0.0.1:$PORT" -Djps.pass="$PASS" -Djp.apk="$JP_APK" -Dadb.port="$APORT" \
+(cd "$W/run" && java -Djps.url="https://127.0.0.1:$PORT" -Djps.pass="$PASS" -Djp.apk="$JP_APK" -Djps.version="$("$JPS_BIN" version)" -Dadb.port="$APORT" \
     -Dadb.work="$W/adb" -Dadb.log="$W/adb.log" -cp "$W/cls" vad.dashing.winpatch.ST) > "$W/out.txt" 2>&1 || true
 [ -n "${JP_VERBOSE:-}" ] && grep '^ok \|^FAIL' "$W/out.txt"
 if grep -q '^ALL OK' "$W/out.txt"; then
