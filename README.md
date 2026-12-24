@@ -1,6 +1,6 @@
 # JetPatchClient
 
-Установщик JetPatch для мультимедиа Jetour Dashing (ГУ Adayo, autochips ac8x, Android 9).
+Установщик JetPatch для мультимедиа Jetour Dashing (ГУ Adayo, autochips ac8x, Android 10).
 
 Сам установщик на ГУ ничего не меняет. Он отправляет заявку на сервер обновлений ([JetPatchServer](https://github.com/uproxe/JetPatchServer)), а после одобрения скачивает и ставит [JetPatch](https://github.com/uproxe/JetPatch), собранный под прошивку этой машины.
 
